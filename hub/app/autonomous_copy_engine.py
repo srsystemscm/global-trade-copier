@@ -1090,17 +1090,50 @@ class AutonomousCopyEngine(SessionGateMixin):
         if not existing:
             return None
 
+        # TWO SCOPES, because the checks below are not asking the same thing.
+        #
+        # `existing` is every leg on the UNDERLYING, whatever month. That is
+        # the right scope for correlated risk: two gold months are one bet,
+        # and a budget that ignored this would be no budget at all.
+        #
+        # `contract` is the legs on THIS contract month, and that is the
+        # right scope for anything describing a broker position. March gold
+        # and June gold are different contracts: an account can hold both,
+        # each with its own stop, and selling one does not touch the other.
+        #
+        # Both checks used `existing`, so a route listing month_slot 0 and
+        # month_slot 1 as successive candidates could never reach the
+        # second: the slot-0 leg was counted again while evaluating slot 1,
+        # the identical refusal came back, and the engine reported the whole
+        # list exhausted -- "nothing tradeable among MGC". The month tier was
+        # modelled, configurable, recorded on every position, and dead.
+        #
+        # Missing month_slot reads as 0. Rows written before the field
+        # existed are front-month, and the dangerous direction is to treat
+        # an unknown slot as its own contract, where a held leg silently
+        # stops blocking anything.
+        slot = int(route.month_slot or 0)
+        contract = [
+            (key, pos) for key, pos in existing
+            if int(pos.get("month_slot") or 0) == slot
+        ]
+        where = f"{symbol} month_slot {slot}"
+
         policy = route.netting or self.netting_policy
 
         # --- opposing legs -------------------------------------------------
         if not policy.get("allow_opposing", False):
-            held = {pos.get("direction") for _, pos in existing}
+            held = {pos.get("direction") for _, pos in contract}
             if chosen["direction"] not in held and held:
-                # Never overflowable: the next product would simply be where
-                # the opposing position got opened instead.
+                # Never overflowable to another PRODUCT: the next product
+                # would simply be where the opposing position got opened
+                # instead. Another contract month is not another product --
+                # it is a position this account can genuinely hold beside
+                # the first -- which is why the scope above, not this flag,
+                # is what lets the month tier work.
                 return Refusal(overflowable=False, reason=(
                     f"already holding {', '.join(sorted(h or '?' for h in held))} "
-                    f"on {symbol} and this signal is {chosen['direction']}. On a "
+                    f"on {where} and this signal is {chosen['direction']}. On a "
                     f"netting account the opposite side does not open a position, "
                     f"it REDUCES the one held -- while this leg would be tracked "
                     f"as {chosen['direction']} with its stop on the wrong side. "
@@ -1109,13 +1142,13 @@ class AutonomousCopyEngine(SessionGateMixin):
 
         # --- how many may stack -------------------------------------------
         max_legs = policy.get("max_legs")
-        same_side = [p for _, p in existing if p.get("direction") == chosen["direction"]]
+        same_side = [p for _, p in contract if p.get("direction") == chosen["direction"]]
         if max_legs is not None and len(same_side) >= int(max_legs):
             # Capacity, so the next candidate is exactly the answer: this is
-            # the case a second product is listed for.
+            # the case a second product -- or a second month -- is listed for.
             return Refusal(overflowable=True, reason=(
                 f"already holding {len(same_side)} {chosen['direction']} leg(s) on "
-                f"{symbol}, at the netting.max_legs limit of {max_legs}"
+                f"{where}, at the netting.max_legs limit of {max_legs}"
             ))
 
         # --- how much they may risk together ------------------------------
