@@ -2380,10 +2380,37 @@ class AutonomousCopyEngine(SessionGateMixin):
         sl_mult, tp_mult = pos.get("sl_mult"), pos.get("tp_mult")
         new_sl = quote - sign * sl_mult * new_atr if sl_mult is not None else None
         new_tp = quote + sign * tp_mult * new_atr if tp_mult is not None else None
-        # A position already moved to breakeven keeps that protection: on the
-        # new contract breakeven is the new entry, not the old price.
-        if pos.get("breakeven_done") and (new_sl is None or sign * (quote - new_sl) > 0):
-            new_sl = quote
+        # NO BREAKEVEN OVERRIDE. This used to read:
+        #
+        #     if pos.get("breakeven_done") and ...:
+        #         new_sl = quote
+        #
+        # meaning to keep a position's earned protection -- "on the new
+        # contract breakeven is the new entry, not the old price". It is
+        # internally consistent and it produces a ZERO-WIDTH STOP. For a
+        # BUY, new_sl is quote - sl_mult * atr, always below quote, so the
+        # guard was always true and the stop landed exactly at the market
+        # it had just been opened at. Measured on GCZ6 -> GCG7: stop 4118.5
+        # against an entry of 4118.5, where the unprotected path gave
+        # 4073.5, a correct 1.5 x ATR away. Any adverse tick closes it.
+        #
+        # The population it hit is the worst one: breakeven_done is only
+        # set once a position has moved far enough in its favour to earn
+        # it, so this fired on precisely the long-held winners that a
+        # weekly system rides through several expiries.
+        #
+        # There is nothing left to protect, which is the part the override
+        # missed. `close(old_ticket)` below REALISES the gain -- the roll
+        # is a close and a re-open, not a transfer -- so the new position
+        # starts at zero P&L with no cushion. A fresh position with a
+        # fresh entry needs a real stop distance, and breakeven_done has
+        # to be cleared with it, or the trailing monitor would trail from
+        # a high-water mark belonging to a position that no longer exists.
+        #
+        # What is NOT preserved, deliberately: the strategy's sense of
+        # riding a protected winner. That cushion was banked in cash at
+        # the close, and pretending it still guards the new leg is what
+        # produced a stop that could not survive one tick.
 
         await self.adapter.close(old_ticket)
         order = OrderRequest(
@@ -2408,6 +2435,12 @@ class AutonomousCopyEngine(SessionGateMixin):
         pos.update({
             "slave_ticket": result.slave_ticket,
             "entry_price": quote,
+            # Cleared with the entry it belonged to. The new leg is at zero
+            # P&L, so it has not earned a free stop yet -- and leaving this
+            # set would have the trailing monitor work from the old leg's
+            # high-water mark. It is set again by the monitor once the new
+            # position moves far enough on its own.
+            "breakeven_done": False,
             "atr": new_atr,
             "sl": new_sl,
             "tp": new_tp,

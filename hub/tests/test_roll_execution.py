@@ -102,14 +102,86 @@ def test_history_and_quote_come_from_the_new_contract():
     assert ("quote", "GC", 0, 765079322) in b.calls
 
 
-def test_breakeven_survives_as_the_new_entry():
-    """A position already at breakeven keeps that protection -- but breakeven
-    on a different contract is the NEW entry, not the old price."""
+def test_a_breakeven_position_still_gets_a_real_stop_distance():
+    """REVERSED on 2026-11-30, and the test it replaces was deliberate:
+
+        A position already at breakeven keeps that protection -- but
+        breakeven on a different contract is the NEW entry, not the old
+        price.                      ... assert b.opened[0]["sl"] == 4120.0
+
+    The rule was carried across correctly and the situation that made it
+    safe was not. On the ORIGINAL position breakeven means sl == entry ==
+    4040.7 while the market has run to 4120 -- the stop sits 79 points
+    below it, because the position has MOVED. After a roll the new entry
+    IS the quote, so the same rule puts the stop exactly on the market the
+    leg was opened at. Zero width, closed by any adverse tick, every time:
+    for a BUY, quote - sl_mult * atr is always below quote, so the guard
+    was always true.
+
+    And the population it hit was the worst available. breakeven_done is
+    only set once a position has run far enough in its favour to earn it,
+    so this fired on precisely the long-held winners that a weekly system
+    rides through several expiries -- the case rolls exist for.
+
+    There is also nothing left to protect, which is the part the override
+    missed: `close(old_ticket)` REALISES the gain. The roll is a close and
+    a re-open, not a transfer, so the new leg starts at zero P&L with no
+    cushion. What is deliberately not preserved is the strategy's sense of
+    riding a protected winner -- that cushion is banked in cash, and
+    pretending it still guards the new leg is what produced a stop that
+    could not survive one tick.
+    """
     b = FakeBroker(quote=4120.0)
     e = _engine(b)
     pos = _seed(e, breakeven_done=True)
     asyncio.run(e._roll_one(("", 379792233, "GC"), pos, "t"))
-    assert b.opened[0]["sl"] == 4120.0
+
+    new_sl = b.opened[0]["sl"]
+    assert new_sl != 4120.0, (
+        "the stop landed exactly on the new entry -- a zero-width stop"
+    )
+    assert new_sl == pytest.approx(4120.0 - 4.8 * pos["atr"], rel=0.02)
+
+
+def test_a_breakeven_short_is_not_given_a_zero_width_stop_either():
+    b = FakeBroker(quote=4120.0)
+    e = _engine(b)
+    pos = _seed(e, direction="SELL", breakeven_done=True)
+    asyncio.run(e._roll_one(("", 379792233, "GC"), pos, "t"))
+    assert b.opened[0]["sl"] == pytest.approx(4120.0 + 4.8 * pos["atr"], rel=0.02)
+
+
+def test_the_breakeven_flag_is_cleared_with_the_entry_it_described():
+    """Left set, the trailing monitor would work from a high-water mark
+    belonging to a position that was closed and banked."""
+    b = FakeBroker(quote=4120.0)
+    e = _engine(b)
+    pos = _seed(e, breakeven_done=True)
+    asyncio.run(e._roll_one(("", 379792233, "GC"), pos, "t"))
+    assert pos["breakeven_done"] is False
+    assert pos["entry_price"] == pytest.approx(4120.0)
+
+
+def test_breakeven_and_fresh_positions_now_roll_identically():
+    """Nothing is left for the flag to distinguish: both legs open at the
+    same quote with the same zero P&L."""
+    b1 = FakeBroker(quote=4120.0)
+    e1 = _engine(b1)
+    asyncio.run(e1._roll_one(("", 379792233, "GC"),
+                             _seed(e1, breakeven_done=True), "t"))
+    b2 = FakeBroker(quote=4120.0)
+    e2 = _engine(b2)
+    asyncio.run(e2._roll_one(("", 379792233, "GC"),
+                             _seed(e2, breakeven_done=False), "t"))
+    assert b1.opened[0]["sl"] == pytest.approx(b2.opened[0]["sl"])
+
+
+def test_a_target_is_re_derived_like_the_stop():
+    b = FakeBroker(quote=4120.0)
+    e = _engine(b)
+    pos = _seed(e, tp_mult=2.0, tp=4200.0)
+    asyncio.run(e._roll_one(("", 379792233, "GC"), pos, "t"))
+    assert b.opened[0]["tp"] == pytest.approx(4120.0 + 2.0 * pos["atr"], rel=0.02)
 
 
 def test_registry_and_stored_state_follow_the_roll():
