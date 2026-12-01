@@ -6,6 +6,7 @@ the stop, carry the risk state -- had no coverage and has never run against a
 live account, because it won't fire until a front month dies.
 """
 import asyncio
+import datetime as dt
 
 import pytest
 
@@ -274,5 +275,99 @@ def test_positions_without_a_contract_are_skipped():
     b = FakeBroker(volumes={0: 2000.0, 1: 30000.0})
     e = _engine(b)
     _seed(e, contract_id=None)
+    asyncio.run(e._check_rolls())
+    assert b.opened == []
+
+
+# --- the calendar backstop, in the sweep -----------------------------------
+#
+# The volume trigger declining is not the same as nothing being wrong. If
+# the figures stop arriving -- or the adapter never had any -- the front
+# month still expires on its published date, and the broker settles what
+# is left on it.
+
+
+def _expiry_in(days):
+    return (dt.datetime.now(dt.timezone.utc).date()
+            + dt.timedelta(days=days)).strftime("%Y%m%d")
+
+
+def _roll_cfg(**over):
+    cfg = {"enabled": True, "min_volume_ratio": 1.0, "check_interval_seconds": 0}
+    cfg.update(over)
+    return {"contract_roll": cfg}
+
+
+def test_the_backstop_rolls_what_volume_would_not():
+    """Front still out-trading the next -- and three days from expiry."""
+    b = FakeBroker(volumes={0: 30000.0, 1: 2000.0})
+    e = _engine(b, **_roll_cfg(days_before_expiry=5))
+    _seed(e, contract_expiry=_expiry_in(3))
+    asyncio.run(e._check_rolls())
+    assert len(b.opened) == 1, "the front month was left to expire"
+
+
+def test_volume_still_decides_outside_the_window():
+    b = FakeBroker(volumes={0: 30000.0, 1: 2000.0})
+    e = _engine(b, **_roll_cfg(days_before_expiry=5))
+    _seed(e, contract_expiry=_expiry_in(40))
+    asyncio.run(e._check_rolls())
+    assert b.opened == [], "rolled on the calendar with liquidity still in the front"
+
+
+def test_an_adapter_with_no_volume_can_still_roll():
+    """THE HOLE THIS CLOSES. NotImplementedError used to `continue`, so a
+    broker that cannot report volume could never roll any position at
+    all -- and that is the case most in need of a calendar."""
+
+    class _NoVolume(FakeBroker):
+        async def get_contract_volume(self, symbol, month_slot=0, contract_id=None):
+            raise NotImplementedError
+
+    b = _NoVolume()
+    e = _engine(b, **_roll_cfg(days_before_expiry=5))
+    _seed(e, contract_expiry=_expiry_in(2))
+    asyncio.run(e._check_rolls())
+    assert len(b.opened) == 1
+
+
+def test_no_volume_and_no_backstop_still_rolls_nothing():
+    """The guard against over-correcting: without a configured limit there
+    is no rule to apply, and rolling on a guess is what the trigger
+    refuses to do in the first place."""
+
+    class _NoVolume(FakeBroker):
+        async def get_contract_volume(self, symbol, month_slot=0, contract_id=None):
+            raise NotImplementedError
+
+    b = _NoVolume()
+    e = _engine(b, **_roll_cfg())
+    _seed(e, contract_expiry=_expiry_in(1))
+    asyncio.run(e._check_rolls())
+    assert b.opened == []
+
+
+def test_the_nearest_expiry_decides_for_the_whole_symbol():
+    """The sweep moves the ladder together, so the contract with delivery
+    on it is the one that sets the deadline -- not the outermost."""
+    b = FakeBroker(volumes={0: 30000.0, 1: 2000.0})
+    e = _engine(b, **_roll_cfg(days_before_expiry=5))
+    _seed(e, contract_expiry=_expiry_in(2))
+    e._positions[("", 379792234, "GC")] = {
+        "slave_ticket": 19, "entry_price": 4040.7, "direction": "BUY", "size": 1.0,
+        "atr": 18.0, "sl": 3953.6, "tp": None, "sl_mult": 4.8, "tp_mult": None,
+        "breakeven_done": False, "month_slot": 1,
+        "contract_id": 765079322, "contract_local": "GCG7",
+        "contract_expiry": _expiry_in(90), "sl_order_id": None, "tp_order_id": None,
+    }
+    trade_registry.record_open(SLAVE, "", 379792234, "GC", 19)
+    asyncio.run(e._check_rolls())
+    assert len(b.opened) == 2, "the far leg's expiry held the near one in place"
+
+
+def test_a_missing_expiry_does_not_fire_the_backstop():
+    b = FakeBroker(volumes={0: 30000.0, 1: 2000.0})
+    e = _engine(b, **_roll_cfg(days_before_expiry=5))
+    _seed(e, contract_expiry=None)
     asyncio.run(e._check_rolls())
     assert b.opened == []

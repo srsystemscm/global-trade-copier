@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import datetime as dt
 import logging
 from dataclasses import dataclass
 import time
@@ -27,7 +28,7 @@ from app.sizing import (
     resolve_sizing_config,
     resolve_bar_size,
 )
-from app.contract_roll import roll_sequence, volume_crossover
+from app.contract_roll import expiry_backstop, roll_sequence, volume_crossover
 from app import deferred_store, position_store
 from app.routing import (
     Route, configured_targets, describe_refusal, resolve_routes,
@@ -155,6 +156,9 @@ class AutonomousCopyEngine(SessionGateMixin):
         self.atr_period = slave_config.get("atr_period", 14)
         self.risk_config = slave_config.get("risk_management", {})
         self.roll_config = slave_config.get("contract_roll", {})
+        # Warn-once, so a missing expiry backstop is said plainly and not
+        # repeated every check interval for the life of the process.
+        self._warned_no_backstop = False
         # Follow the master's MODIFY by re-deriving this leg's stops from the
         # ATR multiple the master's new levels represent. Off means the leg
         # is managed solely by the trailing monitor below, which is how this
@@ -2320,14 +2324,46 @@ class AutonomousCopyEngine(SessionGateMixin):
                 by_symbol.setdefault(key[2], []).append((key, pos))
 
         min_ratio = float(self.roll_config.get("min_volume_ratio", 1.0))
+        days_before = self.roll_config.get("days_before_expiry")
+        if not days_before and not self._warned_no_backstop:
+            # Once per process per slave, not once per sweep. The gap is
+            # worth naming and not worth repeating hourly.
+            self._warned_no_backstop = True
+            logger.warning(
+                "slave=%s contract roll has no days_before_expiry backstop: if "
+                "volume figures stop arriving nothing will roll, and a position "
+                "held to expiry is settled by the broker",
+                self.slave_id,
+            )
+        today = dt.datetime.now(dt.timezone.utc).date()
+
         for symbol, items in by_symbol.items():
             try:
                 front = await self.adapter.get_contract_volume(symbol, month_slot=0)
                 nxt = await self.adapter.get_contract_volume(symbol, month_slot=1)
             except NotImplementedError:
-                continue
+                # NOT `continue` any more. An adapter with no volume support
+                # used to mean this symbol could never roll at all -- the
+                # exact case the backstop exists for -- so the volume
+                # trigger simply declines below and the calendar decides.
+                front = nxt = None
 
             decision = volume_crossover(front, nxt, min_ratio)
+            if not decision.should_roll:
+                # The nearest expiry among the positions actually held: that
+                # is the contract with delivery on it, and the sweep moves
+                # the whole ladder together anyway.
+                expiries = [p.get("contract_expiry") for _, p in items
+                            if p.get("contract_expiry")]
+                backstop = expiry_backstop(
+                    min(expiries) if expiries else None, today, days_before)
+                if backstop.should_roll:
+                    logger.warning(
+                        "slave=%s roll check %s: %s -- rolling on the backstop "
+                        "instead (%s)",
+                        self.slave_id, symbol, decision.reason, backstop.reason,
+                    )
+                    decision = backstop
             logger.info("slave=%s roll check %s: %s", self.slave_id, symbol, decision.reason)
             if not decision.should_roll:
                 continue
