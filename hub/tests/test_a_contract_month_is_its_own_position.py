@@ -236,17 +236,124 @@ def test_a_second_month_entry_is_swallowed_as_a_duplicate():
     )
 
 
-def test_a_target_list_shares_one_month_slot():
-    """The other half. A real fallback chain exists -- and every candidate
-    in it inherits the entry's month_slot, so it can only ever walk across
-    INSTRUMENTS, never across months."""
+def test_a_target_list_without_slots_still_shares_one():
+    """Back compatibility. Every route written before month_slots existed
+    means what it always meant: the entry's slot, for all of them."""
     from app.routing import resolve_routes
     cfg = {"routes": [{"symbol": "XAUUSD", "target": ["MGC", "UGL"],
                        "month_slot": 1}]}
     route, = resolve_routes(cfg, _sig(1))
-    # The fallback list lives in `candidates`; `target` is just its head.
-    assert route.candidates == ["MGC", "UGL"]
-    assert route.month_slot == 1, (
-        "one slot for the whole list: there is nowhere to say that MGC "
-        "means the front month and the next one after it"
+    assert route.candidate_slots() == [("MGC", 1), ("UGL", 1)]
+
+
+# ---------------- the chain, once it can name its months ---------------
+#
+#     "target":      ["MGC", "MGC", "MGC", "UGL"]
+#     "month_slots": [0,     1,     2,     0    ]
+#
+# One entry, so it is a FALLBACK and not a fan-out, and the slots are
+# positional so each candidate names its own contract. The ETF sits last
+# because the months are the real exposure and it is what you reach for
+# when they run out.
+
+
+def _chain_cfg(netting=None, targets=("MGC", "MGC", "MGC", "UGL"),
+               slots=(0, 1, 2, 0)):
+    cfg = {
+        "mode": "autonomous",
+        "atr_period": 14,
+        "sizing": {"mode": "pct_risk", "risk_pct": 0.02,
+                   "capital_base": "balance", "rounding": "floor"},
+        "routes": [{"symbol": "XAUUSD", "target": list(targets),
+                    "month_slots": list(slots)}],
+    }
+    if netting is not None:
+        cfg["netting"] = netting
+    return cfg
+
+
+def test_four_strategies_take_three_months_and_then_the_etf():
+    """The shape this was all for. Four magics, four separate positions,
+    none of them netted onto another."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 1}),
+                        [_sig(i, magic=1000 + i) for i in range(1, 5)])
+    assert [(o["symbol"], o["month_slot"]) for o in broker.opened] == [
+        ("MGC", 0), ("MGC", 1), ("MGC", 2), ("UGL", 0),
+    ]
+
+
+def test_the_etf_is_a_last_resort_not_a_peer():
+    """Two magics with three months free never reach it."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 1}),
+                        [_sig(1, magic=1001), _sig(2, magic=1002)])
+    assert [o["symbol"] for o in broker.opened] == ["MGC", "MGC"]
+
+
+def test_each_month_keeps_its_own_leg_limit():
+    """max_legs is per contract the whole way down: two each across three
+    months is six positions, not two."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 2}),
+                        [_sig(i, magic=1000 + i) for i in range(1, 7)])
+    assert [o["month_slot"] for o in broker.opened] == [0, 0, 1, 1, 2, 2]
+
+
+def test_an_opposing_leg_walks_to_the_next_month_too():
+    """A short need not wait for a long to close: the next month holds it
+    as its own position."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 1, "allow_opposing": False}),
+                        [_sig(1, "BUY"), _sig(2, "SELL")])
+    assert [(o["month_slot"], o["direction"]) for o in broker.opened] == [
+        (0, "BUY"), (1, "SELL"),
+    ]
+
+
+def test_a_short_slot_list_is_refused_rather_than_padded():
+    """A list one short is a typo. Padding it would put a leg on a
+    contract nobody chose."""
+    import pytest
+
+    from app.routing import resolve_routes
+    cfg = {"routes": [{"symbol": "XAUUSD", "target": ["MGC", "MGC", "UGL"],
+                       "month_slots": [0, 1]}]}
+    with pytest.raises(ValueError, match="one each"):
+        resolve_routes(cfg, _sig(1))
+
+
+def test_a_deferred_leg_finds_the_month_it_was_deferred_on():
+    """_route_for searches the candidates, not just the head: a leg held
+    on the third month has to come back to that month, and the route's own
+    month_slot describes only the first."""
+    from app.autonomous_copy_engine import AutonomousCopyEngine
+
+    engine = AutonomousCopyEngine.__new__(AutonomousCopyEngine)
+    engine.slave_config = _chain_cfg()
+    route = engine._route_for(_sig(1), "MGC", 2)
+    assert route is not None, "the third month was unreachable"
+    assert (route.target, route.month_slot) == ("MGC", 2)
+
+
+def test_an_opposing_leg_never_reaches_a_different_instrument():
+    """The safety property the old `overflowable=False` carried.
+
+    The long-side proxies here are LONG-ONLY levered ETFs: a short that
+    overflowed onto one would open the position being refused, on a
+    ticker that cannot hold it. With no second month to walk to, the
+    chain stops rather than finding somewhere else to break the rule.
+    """
+    broker, _, _ = _run(
+        _chain_cfg(netting={"max_legs": 1, "allow_opposing": False},
+                   targets=("MGC", "UGL"), slots=(0, 0)),
+        [_sig(1, "BUY"), _sig(2, "SELL")])
+    assert [o["symbol"] for o in broker.opened] == ["MGC"], (
+        "the short overflowed onto the ETF instead of being refused"
     )
+
+
+def test_it_walks_the_months_but_stops_before_the_etf():
+    """Both halves at once: the short takes the next month, and the ETF
+    behind it is still out of reach."""
+    broker, _, _ = _run(
+        _chain_cfg(netting={"max_legs": 1, "allow_opposing": False}),
+        [_sig(1, "BUY"), _sig(2, "SELL"), _sig(3, "SELL")])
+    opened = [(o["symbol"], o["month_slot"], o["direction"]) for o in broker.opened]
+    assert opened == [("MGC", 0, "BUY"), ("MGC", 1, "SELL"), ("MGC", 2, "SELL")]

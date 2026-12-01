@@ -36,6 +36,7 @@ import asyncio
 import pytest
 
 from app.adapters.base import AdapterError
+from app.routing import Route
 from app.autonomous_copy_engine import (AutonomousCopyEngine, Refusal,
                                         Unavailable)
 
@@ -100,26 +101,26 @@ def test_a_decision_is_not_marked():
 
 # ------------------------------------------- the behaviour --------------
 
-class _Route:
-    def __init__(self, target="UGL"):
-        self.target = target
-        self.candidates = [target]
-        self.month_slot = 0
-        self.atr_period = None
-        self.bar_size = None
-        self.sizing = None
-        self.risk_scale = None
-        self.netting = None
-        self.order_type = "limit"
-        self.outside_rth = True
-        self.limit_offset_pct = 0.01
-        self.tif = "GTC"
-        self.entry_timeout = 93600
-        self.good_till = None
-        self.direction = None
-        self.target_direction = None
-        self.broker_brackets = False
-        self.risk_management = None
+def _Route(target="UGL"):
+    """The REAL Route, not a stand-in for it.
+
+    This was a hand-rolled class mirroring every field, which is a fake
+    that has to be kept in step with a class it cannot see change -- and
+    it duly broke the day Route grew `month_slots` and the method that
+    reads it, failing five tests here for a reason that had nothing to do
+    with what any of them are about. The values below are the only ones
+    these tests care about; everything else is Route's own default.
+    """
+    return Route(
+        target=target,
+        candidates=[target],
+        order_type="limit",
+        outside_rth=True,
+        limit_offset_pct=0.01,
+        tif="GTC",
+        entry_timeout=93600,
+        broker_brackets=False,
+    )
 
 
 def _engine(rejections, refused_flags=()):

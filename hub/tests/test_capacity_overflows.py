@@ -116,7 +116,12 @@ def test_an_opposing_position_is_still_a_wall():
     refusal = engine._netting_check(
         _signal(), Route(target="MGC"), _chosen("MGC", direction="BUY"), ACCOUNT)
     assert refusal is not None
-    assert not refusal.overflowable, (
+    # Asserted as the PROPERTY, not the flag that used to carry it. Since
+    # 2026-11-30 this refusal is overflowable onto another CONTRACT MONTH
+    # of the same future -- a position the account can genuinely hold
+    # beside the first -- and `same_symbol_only` is what still stops it
+    # reaching a different instrument, which is the thing being refused.
+    assert refusal.same_symbol_only, (
         "falling through to another instrument would open the opposing "
         "position somewhere else, which is the thing being refused"
     )

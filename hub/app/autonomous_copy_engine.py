@@ -69,6 +69,15 @@ class Refusal:
 
     reason: str
     overflowable: bool = False
+    # Overflowable only onto ANOTHER CONTRACT OF THE SAME SYMBOL.
+    #
+    # The opposing rule needs both answers at once. Another month of the
+    # same future is a position the account can genuinely hold beside the
+    # first, so the chain should walk to it. A different INSTRUMENT is the
+    # case the rule exists for: the long-side proxies here are long-only
+    # levered ETFs, and "overflowing" a short onto one would open the very
+    # position being refused, on a ticker where it cannot even be held.
+    same_symbol_only: bool = False
 
 
 class Unavailable(str):
@@ -319,10 +328,18 @@ class AutonomousCopyEngine(SessionGateMixin):
             )
 
     def _route_for(self, signal: Signal, target: str, month_slot: int):
-        """The route this signal takes to `target`, as configured NOW."""
+        """The route this signal takes to `target`, as configured NOW.
+
+        Searched across each route's CANDIDATES, not just its head: a leg
+        deferred on the third month of a chain has to find its way back to
+        that month, and the route's own month_slot describes the first
+        candidate only. Returned already narrowed, so the caller gets a
+        route that resolves and keys on the contract it was deferred on.
+        """
         for route in resolve_routes(self.slave_config, signal):
-            if route.target == target and route.month_slot == month_slot:
-                return route
+            for index, (name, slot) in enumerate(route.candidate_slots()):
+                if name == target and slot == month_slot:
+                    return route.for_candidate(index)
         return None
 
     def _restore_deferred_closes(self) -> None:
@@ -1125,13 +1142,11 @@ class AutonomousCopyEngine(SessionGateMixin):
         if not policy.get("allow_opposing", False):
             held = {pos.get("direction") for _, pos in contract}
             if chosen["direction"] not in held and held:
-                # Never overflowable to another PRODUCT: the next product
-                # would simply be where the opposing position got opened
-                # instead. Another contract month is not another product --
-                # it is a position this account can genuinely hold beside
-                # the first -- which is why the scope above, not this flag,
-                # is what lets the month tier work.
-                return Refusal(overflowable=False, reason=(
+                # Overflowable, but only down the SAME contract: the next
+                # month holds this leg as its own position with its own
+                # stop, while the next instrument would simply be where the
+                # opposing position got opened instead.
+                return Refusal(overflowable=True, same_symbol_only=True, reason=(
                     f"already holding {', '.join(sorted(h or '?' for h in held))} "
                     f"on {where} and this signal is {chosen['direction']}. On a "
                     f"netting account the opposite side does not open a position, "
@@ -1210,15 +1225,32 @@ class AutonomousCopyEngine(SessionGateMixin):
         # cannot be settled when the route is written.
         await self._await_preflight()
 
-        candidates = route.candidates or [route.target]
+        # (target, month_slot) pairs: the chain may walk CONTRACT MONTHS as
+        # well as instruments, which is the shape a futures route wants --
+        # front, next, the one after, and a levered ETF behind all three.
+        pairs = route.candidate_slots()
+        candidates = [name for name, _ in pairs]
         # One account snapshot for the whole chain -- see _size_candidate.
         accounts: Dict[str, Any] = {}
         rejected = []
         refused = []
         chosen = None
-        for candidate in candidates:
+        # Set by a refusal that may only overflow down the same contract.
+        restrict_to: Optional[str] = None
+        for index, candidate in enumerate(candidates):
+            if restrict_to is not None and candidate != restrict_to:
+                rejected.append((candidate, (
+                    f"not tried: an earlier refusal on {restrict_to} may only "
+                    f"move to another contract of {restrict_to}, not to a "
+                    f"different instrument")))
+                continue
+            # The route AS IT APPLIES TO THIS CANDIDATE. Everything from
+            # here on -- the contract resolve, the netting scope, the
+            # position key, the deferral key -- reads route.month_slot, so
+            # narrowing it once here is what makes the walk real.
+            cand_route = route.for_candidate(index)
             sized, reason = await self._size_candidate(
-                signal, route, candidate, sl_mult, tp_mult,
+                signal, cand_route, candidate, sl_mult, tp_mult,
                 # Candidates run largest first by convention, so anything
                 # before the last has a smaller one to fall through to.
                 has_smaller_alternative=(candidate is not candidates[-1]),
@@ -1232,10 +1264,10 @@ class AutonomousCopyEngine(SessionGateMixin):
             # on BITU is when the overflow product earns its place, and
             # refusing the signal there would throw away the flexibility the
             # list was written to provide.
-            refusal = self._netting_check(signal, route, sized, sized["account"])
+            refusal = self._netting_check(signal, cand_route, sized, sized["account"])
             if refusal is None:
                 refusal = await self._margin_refusal(
-                    signal, route, sized, sized["real_account"])
+                    signal, cand_route, sized, sized["real_account"])
             if refusal is not None:
                 rejected.append((candidate, refusal.reason))
                 refused.append(refusal.reason)
@@ -1244,9 +1276,18 @@ class AutonomousCopyEngine(SessionGateMixin):
                     # list is not an answer to it, so stop here instead of
                     # finding a different instrument to break it on.
                     break
+                if refusal.same_symbol_only:
+                    # Narrowed, not stopped. Later months of this contract
+                    # are still fair game; a different instrument is not,
+                    # and would be the rule broken somewhere else.
+                    restrict_to = candidate
                 continue
 
             chosen = sized
+            # REBOUND, so the open below uses the candidate's month rather
+            # than the entry's. Without this the leg resolves, keys and
+            # defers against slot 0 whichever month it actually chose.
+            route = cand_route
             break
 
         if chosen is None:

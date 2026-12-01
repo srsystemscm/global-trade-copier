@@ -113,6 +113,39 @@ class Route:
     # candidate, so anything keyed on "the route's instrument" -- the
     # deferral and its log lines -- is unchanged.
     candidates: List[str] = field(default_factory=list)
+    # One contract month per candidate, parallel to `candidates`.
+    #
+    # `month_slot` above is the ENTRY's, and for a long time it was the
+    # only one -- so a preference list could walk across instruments and
+    # never across months. That is the wrong way round for futures: the
+    # account's own answer to two strategies wanting the same contract is
+    # the NEXT MONTH, a separate position with its own stop, and a
+    # levered ETF is the thing you fall back to when the months run out
+    # rather than the first alternative reached.
+    #
+    # Empty means "the entry's slot for every candidate", which is what
+    # every route written before this parsed to.
+    month_slots: List[int] = field(default_factory=list)
+
+    def candidate_slots(self) -> List[Tuple[str, int]]:
+        """(target, month_slot) in the order they should be tried."""
+        names = self.candidates or [self.target]
+        slots = self.month_slots or []
+        return [(name, int(slots[i]) if i < len(slots) else self.month_slot)
+                for i, name in enumerate(names)]
+
+    def for_candidate(self, index: int) -> "Route":
+        """This route as it applies to one candidate.
+
+        Everything downstream reads `route.target` and `route.month_slot`
+        -- the contract resolve, the netting scope, the position key, the
+        deferral key. Replacing both here is what lets a chain walk months
+        without threading a slot through every one of those call sites.
+        """
+        from dataclasses import replace
+
+        name, slot = self.candidate_slots()[index]
+        return replace(self, target=name, month_slot=slot)
     # Per-strategy netting policy, overriding the slave's. A pyramiding
     # strategy may stack three legs where everything else on the slave
     # stacks none.
@@ -234,12 +267,33 @@ def resolve_routes(slave_config: Dict[str, Any], signal: Signal) -> List[Route]:
         else:
             groups = [[str(t) for t in target_entry]]
 
+        # One slot per candidate, in the same order. A bare `month_slot`
+        # still applies to the whole group, so every route written before
+        # this parses to exactly what it did.
+        slots_entry = entry.get("month_slots")
+        if slots_entry is None:
+            group_slots: List[int] = []
+        else:
+            group_slots = [int(x) for x in slots_entry]
+            # Said out loud rather than padded. A list one short is a
+            # typo, and silently giving the last candidate the entry's
+            # slot would put a leg on a contract nobody chose.
+            if fan_out is None and groups and len(group_slots) != len(groups[0]):
+                raise ValueError(
+                    f"route for {entry.get('symbol')!r} gives {len(group_slots)} "
+                    f"month_slots for {len(groups[0])} target(s); they are "
+                    f"positional, so there must be one each"
+                )
+
         for group in groups:
             target = group[0]
             matched.append(
                 Route(
                     target=target,
-                    month_slot=int(entry.get("month_slot", 0)),
+                    # The head candidate's slot, so a route that is never
+                    # expanded still describes its own first destination.
+                    month_slot=(int(group_slots[0]) if group_slots and fan_out is None
+                                else int(entry.get("month_slot", 0))),
                     magic=magic,
                     account=None if account is None else str(account),
                     sizing=entry.get("sizing"),
@@ -268,6 +322,7 @@ def resolve_routes(slave_config: Dict[str, Any], signal: Signal) -> List[Route]:
                                 else float(entry["risk_scale"])),
                     broker_brackets=bool(entry.get("broker_brackets", True)),
                     candidates=list(group),
+                    month_slots=list(group_slots) if fan_out is None else [],
                     netting=entry.get("netting"),
                     split_slices=(None if entry.get("split_slices") is None
                                   else int(entry["split_slices"])),
