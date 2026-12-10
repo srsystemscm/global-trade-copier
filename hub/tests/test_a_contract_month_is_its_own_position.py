@@ -357,3 +357,45 @@ def test_it_walks_the_months_but_stops_before_the_etf():
         [_sig(1, "BUY"), _sig(2, "SELL"), _sig(3, "SELL")])
     opened = [(o["symbol"], o["month_slot"], o["direction"]) for o in broker.opened]
     assert opened == [("MGC", 0, "BUY"), ("MGC", 1, "SELL"), ("MGC", 2, "SELL")]
+
+
+# ---------------- allow_opposing TURNS THE WALK OFF --------------------
+#
+# The month walk is triggered BY the opposing refusal, so the two
+# settings are alternatives rather than companions:
+#
+#     allow_opposing false  ->  refuse on this contract, walk to the next
+#                               month, two positions with their own stops
+#     allow_opposing true   ->  no refusal, no walk, both legs on month 0,
+#                               netted against each other on the broker
+#
+# Worth pinning because "allow opposing" READS like the setting that
+# permits holding opposing legs, and on a netting account it is the one
+# that stops them being held apart.
+
+
+def test_allow_opposing_puts_both_legs_on_one_contract():
+    """The chain offers three months and neither leg leaves the first."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 2, "allow_opposing": True}),
+                        [_sig(1, "BUY"), _sig(2, "SELL")])
+    assert [(o["month_slot"], o["direction"]) for o in broker.opened] == [
+        (0, "BUY"), (0, "SELL"),
+    ], "the opposing leg walked, so allow_opposing did not take effect"
+
+
+def test_refusing_them_is_what_separates_them():
+    """The same signals, the same chain, the setting flipped."""
+    broker, _, _ = _run(_chain_cfg(netting={"max_legs": 2, "allow_opposing": False}),
+                        [_sig(1, "BUY"), _sig(2, "SELL")])
+    assert [(o["month_slot"], o["direction"]) for o in broker.opened] == [
+        (0, "BUY"), (1, "SELL"),
+    ]
+
+
+def test_without_months_configured_there_is_nowhere_to_walk():
+    """And then refusing is all it does: one leg is simply declined. This
+    is the state every live slave is in today -- every route is a single
+    month_slot 0."""
+    broker, _, _ = _run(_cfg(slots=(0,), netting={"max_legs": 2, "allow_opposing": False}),
+                        [_sig(1, "BUY"), _sig(2, "SELL")])
+    assert [o["direction"] for o in broker.opened] == ["BUY"]
