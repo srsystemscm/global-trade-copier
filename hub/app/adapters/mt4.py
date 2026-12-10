@@ -1,7 +1,8 @@
 import asyncio
 import json
 import logging
-from typing import List, Optional
+import time
+from typing import Dict, List, Optional
 
 import zmq
 import zmq.asyncio
@@ -102,6 +103,10 @@ class MT4Adapter(BrokerAdapter):
         self.host = host
         self.port = port
         self.timeout_s = timeout_ms / 1000
+        # cmd -> when it last went unanswered. Present means "already said
+        # so at ERROR", which is what keeps a closed terminal from writing
+        # one every polling interval for as long as it stays shut.
+        self._silent: Dict[str, float] = {}
         self.max_retries = max_retries if max_retries is not None else settings.adapter_max_retries
         self.retry_base_delay = retry_base_delay if retry_base_delay is not None else settings.adapter_retry_base_delay
         self.ctx = zmq.asyncio.Context.instance()
@@ -159,9 +164,34 @@ class MT4Adapter(BrokerAdapter):
             await self.sock.send_string(json.dumps(command, separators=(",", ":")))
             try:
                 raw = await asyncio.wait_for(self.sock.recv(), timeout=self.timeout_s)
+                #--- Answered. Suppressing the repeats is only safe if the
+                #--- recovery is loud: otherwise a slave that went quiet for
+                #--- an hour and came back leaves one ERROR and no ending.
+                if self._silent.pop(command.get("cmd"), None) is not None:
+                    logger.warning(
+                        "MT4Adapter[%s] answering again on %s",
+                        self.slave_id, command.get("cmd"),
+                    )
             except asyncio.TimeoutError:
-                logger.error(
-                    "MT4Adapter[%s] timed out waiting for ACK on %s", self.slave_id, command.get("cmd")
+                # ERROR ONCE, then DEBUG until it changes.
+                #
+                # A terminal that is closed does not answer, and whatever
+                # polls keeps asking: mt5-dwx-futures-1 logged this every
+                # 60 seconds for days while its slave was paused and its
+                # terminal deliberately shut. An ERROR a minute, forever,
+                # for a state somebody chose is how a log stops being read
+                # -- and on an unattended box the log is the only thing
+                # that would carry a real failure.
+                #
+                # Keyed by command, because PING going quiet while OPEN
+                # still works is a different fact from both going quiet.
+                cmd = command.get("cmd")
+                first = self._silent.get(cmd) is None
+                self._silent[cmd] = time.time()
+                (logger.error if first else logger.debug)(
+                    "MT4Adapter[%s] timed out waiting for ACK on %s%s",
+                    self.slave_id, cmd,
+                    "" if first else " (still silent; logged once at ERROR)",
                 )
                 self._open_socket()  # the REQ socket is now out of sync; must be rebuilt
                 raise AdapterTimeoutError(
