@@ -25,7 +25,7 @@ all the time and that machine cannot.
 | 5 IBC | not started -- no IBC on this machine |
 | 6 the hub | runs on the production PC from the repo checkout; four steps below have changed since this was written |
 | 7 heartbeat | not started. **The snippet below had the wrong port** -- fixed |
-| 8 verification | steps 1-3 effectively proven on the production PC, never on a VPS. Step 4 (reboot with a position open) and step 5 (a real 17:15 restart) remain unproven anywhere |
+| 8 verification | steps 1-3 effectively proven on the production PC, never on a VPS. Step 4 (reboot with a position open) unproven anywhere. Step 5: Gateway's daily auto-restart is confirmed working; the hub's recovery across it is not |
 
 **Phase 0 step 1 is mostly answered** and the answer is the good one:
 Gateway has never asked for 2FA here, so "The weekly tap" may not apply.
@@ -34,7 +34,10 @@ live account -- but it does not block the build either way. The tap, if
 it appears, is a push notification approved from the phone rather than
 an RDP session.
 
-The next real step is therefore **Phase 1**: create the instance.
+The next real step is therefore **Phase 1**: create the instance --
+after settling the slave-terminal question in step 2, which decides
+whether the box is 4 GB or 8 GB and cannot be changed with a slider
+later.
 
 ### What has changed in the hub since 2026-10-30
 
@@ -125,6 +128,29 @@ session widens the blast radius of every `push.ps1`.
    ~1.5 GB, the hub ~150 MB.
    - **4 GB / 2 vCPU minimum.**
    - **8 GB** if any MT4 slave terminal will ever run here.
+
+   **This is now a live decision, not a hypothetical (2026-12-10).**
+   `mt5-icm-1` and `mt5-dwx-futures-1` are both configured
+   `host: 127.0.0.1` -- their terminals run on whatever box the hub runs
+   on, which today is the production PC. Moving the hub without moving
+   them leaves both pointing at a loopback address with nothing on it.
+
+   Three ways out, and they size the box differently:
+
+   - **Move the slave terminals here too.** Then **8 GB**, and they are
+     up whenever the box is. This is the only option where those two
+     slaves copy 24/7, which is the whole reason for the move.
+   - **Leave them on the PC and reach them over WireGuard**, changing
+     `host` from `127.0.0.1` to the PC's mesh address. 4 GB is enough.
+     But those slaves are then only live while the PC is, so they are
+     down exactly when the move was supposed to help.
+   - **Accept them being down** and run only the IBKR legs on the VPS.
+     4 GB. Honest, if those two are not carrying real risk yet --
+     `mt5-dwx-futures-1` is paused and has never ACKed, so it may
+     already be in this category.
+
+   Decide before picking the plan: Lightsail resizing means a snapshot
+   and a new instance, not a slider.
 3. **Region:** match ops_hub (`us-east-2`) so there is one less variable. The
    two boxes do not talk, so this is only about your own RDP latency.
 4. **Optional, and not a prerequisite: a second IBKR username.**
@@ -403,6 +429,13 @@ Do these in order, and do not skip 4.
    `slave_disconnected`, one or more failed recovery attempts while Gateway
    is still coming up, then `slave_session_recovered`. Confirm it still
    places orders afterward.
+
+   **Partial evidence, 2026-12-10 (Chris): Gateway has been auto-restarting
+   daily as expected** on the production PC. That covers Gateway's own
+   half. What is still unproven is the hub's half across that restart --
+   the `slave_disconnected` -> `slave_session_recovered` sequence, and
+   that it places orders afterward -- and all of it on the VPS rather
+   than beside a desktop someone is using.
 6. Snapshot the instance.
 
 ---
