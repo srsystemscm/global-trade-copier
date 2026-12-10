@@ -142,12 +142,18 @@ session widens the blast radius of every `push.ps1`.
    the copier. The only thing that must share the hub's box is IB
    Gateway, because its API socket has no authentication (see above).
 
-   **Follow-up, not a sizing matter:** `mt5-dwx-futures-1` is configured
-   `host: 127.0.0.1, port: 5562` while its terminal is on another box.
-   Nothing listens on 5562 beside the hub, and the adapter has been
-   timing out on POSITIONS every 60s continuously -- which reads as a
-   flaky adapter and is a config pointing at the wrong machine. Its
-   `host` needs to be that terminal's address, mesh or otherwise.
+   **On `mt5-dwx-futures-1`'s timeouts, corrected twice:** its adapter
+   logs a POSITIONS timeout every 60s, and the reason is that **its
+   terminal is closed**. It has connected through GTC from this machine
+   before; the slave is paused and the terminal is kept shut while the
+   PC is in use (Chris, 2026-12-10). Not a flaky adapter, and not a
+   config pointing at the wrong box -- both of which were guessed here
+   before asking.
+
+   What is genuinely open for the migration is its `host`. It is
+   `127.0.0.1` today, which was right while the terminal ran beside the
+   hub. Once the hub is on the VPS, `host` has to name wherever that
+   terminal actually runs.
 3. **Region:** match ops_hub (`us-east-2`) so there is one less variable. The
    two boxes do not talk, so this is only about your own RDP latency.
 4. **Optional, and not a prerequisite: a second IBKR username.**
