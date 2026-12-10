@@ -17,7 +17,7 @@ all the time and that machine cannot.
 
 | Phase | State |
 |---|---|
-| 0 before the box | **BLOCKED** -- the 2FA question is unanswered, and it decides whether a weekly tap is needed. Plan and region not chosen. A second IBKR username is listed as an optional route and is unconfirmed. |
+| 0 before the box | mostly answered. **Gateway has never prompted for 2FA** on the `DUR314653` paper account (Client Portal does), so hands-off seven days a week looks likely -- unproven across an unattended Sunday boundary, and re-check on a live account. Plan and region not chosen. A second IBKR username is an optional, unconfirmed route. |
 | 1 the instance | not started |
 | 2 autologon | not started |
 | 3 WireGuard | not started |
@@ -27,15 +27,14 @@ all the time and that machine cannot.
 | 7 heartbeat | not started. **The snippet below had the wrong port** -- fixed |
 | 8 verification | steps 1-3 effectively proven on the production PC, never on a VPS. Step 4 (reboot with a position open) and step 5 (a real 17:15 restart) remain unproven anywhere |
 
-**Answer Phase 0 step 1 first.** If IBKR Mobile 2FA is on, "The weekly
-tap" below is unavoidable and the box is hands-off for six days a week,
-not seven. That may change what is being built toward, so it is worth
-settling before an instance exists.
+**Phase 0 step 1 is mostly answered** and the answer is the good one:
+Gateway has never asked for 2FA here, so "The weekly tap" may not apply.
+It is not proven across an unattended Sunday, and it can change on a
+live account -- but it does not block the build either way. The tap, if
+it appears, is a push notification approved from the phone rather than
+an RDP session.
 
-It does not block the build either way. The tap is a push notification
-approved from the phone, not an RDP session, and Phase 0 step 4 covers
-the optional second username that would also let the phone be used for
-looking at positions.
+The next real step is therefore **Phase 1**: create the instance.
 
 ### What has changed in the hub since 2026-10-30
 
@@ -101,6 +100,27 @@ session widens the blast radius of every `push.ps1`.
    decides whether the box is ever truly hands-off. See "The weekly tap"
    below. Paper logins use your real username with `TradingMode=paper`, so
    2FA policy follows the real account.
+
+   **Observed 2026-12-10 (Chris): Gateway has never asked for 2FA.** The
+   Client Portal web login does; Gateway does not. The account in use is
+   `DUR314653` -- a `DU` paper account, which both IBKR slaves share on
+   separate client ids.
+
+   So the likely answer is that this box CAN be hands-off seven days a
+   week, and "The weekly tap" below may not apply at all. Two things keep
+   it from being settled:
+
+   - The weekly re-auth is specifically the first Gateway start after
+     01:00 ET on Sunday. Gateway has only ever been started by hand here,
+     so a continuously running Gateway crossing that boundary unattended
+     has not been tested. The first Sunday on the VPS is the real answer.
+   - 2FA policy follows the REAL account, so moving from this paper
+     account to a funded live one can reintroduce it. Re-check then
+     rather than assuming this carries over.
+
+   Either way it is not a blocker: Phase 7's heartbeat is what tells you
+   a login did not come back, and the tap -- if it ever appears -- is a
+   push notification, not an RDP session.
 2. **Pick the plan.** Windows Server itself takes ~2 GB, Gateway's JVM
    ~1.5 GB, the hub ~150 MB.
    - **4 GB / 2 vCPU minimum.**
