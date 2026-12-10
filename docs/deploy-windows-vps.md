@@ -8,6 +8,66 @@ Written 2026-10-30, for the IBKR paper leg (`DUR314653`).
 > predates the IBKR work and is *not* what this runbook uses. Ignore it, or
 > delete it once this is proven.
 
+## Status -- 2026-12-10
+
+Marked so this reads as a live checklist rather than a one-time write-up.
+**The box does not exist yet**: everything below runs on Chris's
+production PC, which is the reason for the move -- the engine has to run
+all the time and that machine cannot.
+
+| Phase | State |
+|---|---|
+| 0 before the box | mostly answered. **Gateway has never prompted for 2FA** on the `DUR314653` paper account (Client Portal does), so hands-off seven days a week looks likely -- unproven across an unattended Sunday boundary, and re-check on a live account. Plan and region not chosen. A second IBKR username is an optional, unconfirmed route. |
+| 1 the instance | not started. **Plan settled: 4 GB / 2 vCPU** -- no slave terminal runs on this box |
+| 2 autologon | not started |
+| 3 WireGuard | not started |
+| 4 IB Gateway | runs on the production PC on 4002; nothing installed on a VPS |
+| 5 IBC | not started -- no IBC on this machine |
+| 6 the hub | runs on the production PC from the repo checkout; four steps below have changed since this was written |
+| 7 heartbeat | not started. **The snippet below had the wrong port** -- fixed |
+| 8 verification | steps 1-3 effectively proven on the production PC, never on a VPS. Step 4 (reboot with a position open) unproven anywhere. Step 5: Gateway's daily auto-restart is confirmed working; the hub's recovery across it is not |
+
+**Phase 0 step 1 is mostly answered** and the answer is the good one:
+Gateway has never asked for 2FA here, so "The weekly tap" may not apply.
+It is not proven across an unattended Sunday, and it can change on a
+live account -- but it does not block the build either way. The tap, if
+it appears, is a push notification approved from the phone rather than
+an RDP session.
+
+The next real step is therefore **Phase 1**: create the instance, at
+**4 GB / 2 vCPU**. The slave-terminal question in step 2 is settled --
+none run here.
+
+### What has changed in the hub since 2026-10-30
+
+Four of these matter to an unattended box and none existed when this
+runbook was written:
+
+- A slave whose broker is not reachable at startup is now RETRIED every
+  60s, forever, instead of being left out until someone restarts the hub
+  (`33072ec`, codex L-42). On a box where Gateway and the hub both start
+  at logon, the hub winning that race is the normal case, not an edge
+  one -- this phase used to end with two live accounts uncopied.
+- The master bridge is **1.10**. Below 1.09 a leaked ZeroMQ reference
+  count could brick a master permanently across reboots, curable only by
+  clearing MT4 global variables by hand (codex L-39). Deploy 1.10 to
+  every master box before they are unattended.
+- The contract roll has a calendar floor (`days_before_expiry`). Without
+  it, a stalled volume feed means nothing rolls and a position reaches
+  expiry (codex A-25).
+- A rolled position keeps a stop it can survive (codex L-41).
+
+Also now true, and not in the steps below:
+
+- **The hub answers on 8010, not 8000.** `hub/.env` sets
+  `TC_HTTP_PORT=8010`.
+- **The UI is built output.** `ui/dist` is untracked, so the box needs
+  `cd ui; npm run build` or it serves nothing.
+- `hub/.env` also moves the database and log off any synced folder:
+  `TC_DB_PATH`, `TC_LOG_DIR`.
+
+---
+
 ## Why these two live on one box
 
 IB Gateway's API socket has **no authentication**. Its only controls are
@@ -42,12 +102,92 @@ session widens the blast radius of every `push.ps1`.
    decides whether the box is ever truly hands-off. See "The weekly tap"
    below. Paper logins use your real username with `TradingMode=paper`, so
    2FA policy follows the real account.
+
+   **Observed 2026-12-10 (Chris): Gateway has never asked for 2FA.** The
+   Client Portal web login does; Gateway does not. The account in use is
+   `DUR314653` -- a `DU` paper account, which both IBKR slaves share on
+   separate client ids.
+
+   So the likely answer is that this box CAN be hands-off seven days a
+   week, and "The weekly tap" below may not apply at all. Two things keep
+   it from being settled:
+
+   - The weekly re-auth is specifically the first Gateway start after
+     01:00 ET on Sunday. Gateway has only ever been started by hand here,
+     so a continuously running Gateway crossing that boundary unattended
+     has not been tested. The first Sunday on the VPS is the real answer.
+   - 2FA policy follows the REAL account, so moving from this paper
+     account to a funded live one can reintroduce it. Re-check then
+     rather than assuming this carries over.
+
+   Either way it is not a blocker: Phase 7's heartbeat is what tells you
+   a login did not come back, and the tap -- if it ever appears -- is a
+   push notification, not an RDP session.
 2. **Pick the plan.** Windows Server itself takes ~2 GB, Gateway's JVM
    ~1.5 GB, the hub ~150 MB.
    - **4 GB / 2 vCPU minimum.**
    - **8 GB** if any MT4 slave terminal will ever run here.
+
+   **Settled 2026-12-10 (Chris): 4 GB. No slave terminal runs here.**
+
+   - `mt5-icm-1` is a tester and will not be used live.
+   - `mt5-dwx-futures-1` already runs on a VPS of its own and has no
+     future use on the production PC.
+   - No MT4 is being moved, and the production PC does not need to reach
+     the new box at all.
+
+   A slave terminal does not need the hub beside it. The hub is ONE
+   process: it connects OUT to each slave's bridge port and the masters
+   dial IN to it. A slave box runs the `SlaveBridge` EA, not a copy of
+   the copier. The only thing that must share the hub's box is IB
+   Gateway, because its API socket has no authentication (see above).
+
+   **On `mt5-dwx-futures-1`'s timeouts, corrected twice:** its adapter
+   logs a POSITIONS timeout every 60s, and the reason is that **its
+   terminal is closed**. It has connected through GTC from this machine
+   before; the slave is paused and the terminal is kept shut while the
+   PC is in use (Chris, 2026-12-10). Not a flaky adapter, and not a
+   config pointing at the wrong box -- both of which were guessed here
+   before asking.
+
+   What is genuinely open for the migration is its `host`. It is
+   `127.0.0.1` today, which was right while the terminal ran beside the
+   hub. Once the hub is on the VPS, `host` has to name wherever that
+   terminal actually runs.
 3. **Region:** match ops_hub (`us-east-2`) so there is one less variable. The
    two boxes do not talk, so this is only about your own RDP latency.
+4. **Optional, and not a prerequisite: a second IBKR username.**
+
+   IBKR allows one active brokerage session per username, so opening the
+   IBKR Mobile app *to trade or browse positions* with the Gateway's
+   login disconnects Gateway and stops the copier. A free secondary
+   username, created in Client Portal under
+   Settings > User Settings > Users & Access Rights, separates them: one
+   login used only by Gateway and IBC, the other on your phone.
+
+   **UNCONFIRMED** -- taken from research Chris brought on 2026-12-10,
+   not verified against Client Portal, and IBKR's rules here change.
+   Confirm before relying on it.
+
+   **If it does not pan out, the deployment still works.** Approving a
+   2FA prompt is not a session: IB Key authentication and the IBKR
+   Mobile trading app are different things. IBC supplies the credentials
+   and the weekly login sends an IB Key push to approve with one tap --
+   see "The weekly tap". What you lose without a second username is
+   only the ability to browse positions on your phone while the copier
+   runs; you do not lose hands-off operation, and you do not have to RDP
+   in on Sundays except when the re-login fails, which Phase 7's
+   heartbeat is there to tell you.
+
+   **If you do split them, the API login keeps the market data
+   subscriptions.** They attach to usernames, not accounts. The hub
+   prices every limit order through `get_quote` and sizes every leg from
+   `get_price_history`, so a Gateway login without data refuses signals
+   it cannot price -- and that failure looks exactly like the one seen on
+   2026-11-15, when IBKR's usfuture data farm went inactive mid-session
+   and every later ETH signal produced no IBKR leg, the copier behaving
+   correctly with no way to say why. Verify the subscriptions after
+   splitting, not before.
 
 ## Phase 1 -- the instance
 
@@ -103,6 +243,11 @@ nothing. A WireGuard mesh keeps public ingress at zero.
    `ListenPort = 51820` and the static IP. Masters dial out with
    `PersistentKeepalive = 25`.
 4. Verify with `ping 10.8.0.1` from a master box **before** touching the EAs.
+5. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
+   Then RDP rides the VPN instead of an allowlisted public port, which is
+   what lets Phase 1's firewall stay closed to 3389 from everywhere but
+   the mesh. A mobile RDP client is enough to restart the hub or read the
+   log; nothing on the box needs a public hostname.
 
 Then the master EAs point at `10.8.0.1:5555` / `:5557`, and the hub binds to
 the WireGuard address only (Phase 6).
@@ -213,6 +358,37 @@ second place to look when something breaks.
    `hub/app/main.py:75` hardcodes CORS to `localhost:5173`; fine through a
    tunnel, but it must become configurable before the UI gets a real hostname.
 
+7. **Build the UI.** The hub serves `ui/dist`, which is NOT tracked, so a
+   fresh clone has no UI at all:
+
+   ```
+   cd ui
+   npm install
+   npm run build
+   ```
+
+   Repeat after any change under `ui/src`, or the hub keeps serving the
+   previous build and the change looks like it did nothing.
+
+8. **Set the port and the data paths** in the same `hub\.env` as step 3:
+
+   ```
+   TC_HTTP_PORT=8010
+   TC_DB_PATH=C:/GTC/data/tradecopier.db
+   TC_LOG_DIR=C:/GTC/logs
+   ```
+
+   8010 rather than the 8000 default because the dashboard and every
+   runbook step expect it. The database and log go outside the repo and
+   outside any synced folder: a file copied mid-write is a known way to
+   get lock stalls and corruption, and that file is the record of every
+   open position. Create `C:/GTC/data` and `C:/GTC/logs` first.
+
+9. Per slave with the roll enabled, set `contract_roll.days_before_expiry`.
+   Without it the roll has no floor: if volume figures stop arriving,
+   nothing rolls and the position reaches expiry. The hub logs this once
+   per process when it is missing.
+
 ## Phase 7 -- heartbeat
 
 Nothing running on this box can report its own death. Use the pattern
@@ -227,13 +403,18 @@ listening and the hub answers `/status`:
 
 ```powershell
 $gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8000/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
+$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
 if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 }
 ```
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
 images ship, and PS7-only syntax has silently broken restart tracking in this
 fleet before.
+
+**The port above was 8000 until 2026-12-10.** `hub/.env` sets
+`TC_HTTP_PORT=8010`, so the check would have failed on a correctly
+running hub -- and a heartbeat that cannot go green is worse than none,
+because the alert it raises is about itself.
 
 ## Phase 8 -- verification
 
@@ -251,6 +432,13 @@ Do these in order, and do not skip 4.
    `slave_disconnected`, one or more failed recovery attempts while Gateway
    is still coming up, then `slave_session_recovered`. Confirm it still
    places orders afterward.
+
+   **Partial evidence, 2026-12-10 (Chris): Gateway has been auto-restarting
+   daily as expected** on the production PC. That covers Gateway's own
+   half. What is still unproven is the hub's half across that restart --
+   the `slave_disconnected` -> `slave_session_recovered` sequence, and
+   that it places orders afterward -- and all of it on the VPS rather
+   than beside a desktop someone is using.
 6. Snapshot the instance.
 
 ---
