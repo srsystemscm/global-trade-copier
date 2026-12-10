@@ -1961,6 +1961,31 @@ function PortfolioImportForm({ slave, onDone }) {
   const [plan, setPlan] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
+  // "replace" is the default for the same reason it is in the hub. "add"
+  // is for assigning ONE newly approved strategy to a slave already
+  // running a book, without re-exporting that book and risking a stale
+  // copy of it.
+  const [mode, setMode] = useState("replace");
+
+  // The plan DEPENDS on the mode -- the two differ in what happens to
+  // the magics the file does not mention -- so switching re-asks the hub
+  // rather than leaving a preview on screen that describes the other
+  // one. That mattered enough to re-plan on a click: the stale preview
+  // would have been the most convincing wrong thing on the page.
+  async function replan(nextMode) {
+    setMode(nextMode);
+    if (!document_) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await api.importPortfolio(slave.id, document_, true, nextMode);
+      setPlan(res.plan);
+    } catch (e) {
+      setErr(importError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function choose(event) {
     const file = event.target.files && event.target.files[0];
@@ -1982,7 +2007,7 @@ function PortfolioImportForm({ slave, onDone }) {
 
     setBusy(true);
     try {
-      const res = await api.importPortfolio(slave.id, parsed, true);
+      const res = await api.importPortfolio(slave.id, parsed, true, mode);
       setDocument(parsed);
       setPlan(res.plan);
     } catch (e) {
@@ -1996,7 +2021,7 @@ function PortfolioImportForm({ slave, onDone }) {
     setBusy(true);
     setErr(null);
     try {
-      await api.importPortfolio(slave.id, document_, false);
+      await api.importPortfolio(slave.id, document_, false, mode);
       onDone && onDone();
     } catch (e) {
       setErr(importError(e));
@@ -2010,6 +2035,35 @@ function PortfolioImportForm({ slave, onDone }) {
         Portfolio file from PM
         <input type="file" accept="application/json,.json" onChange={choose} disabled={busy} />
       </label>
+
+      <div className="import-mode">
+        <span className="row-k">How to apply</span>
+        <div className="import-mode-choice">
+          <button
+            type="button"
+            className={`btn btn-tiny${mode === "replace" ? " btn-on" : ""}`}
+            onClick={() => replan("replace")}
+            disabled={busy}
+            title="This file is the slave's whole book: a strategy it does not list stops being taken"
+          >
+            Replace the book
+          </button>
+          <button
+            type="button"
+            className={`btn btn-tiny${mode === "add" ? " btn-on" : ""}`}
+            onClick={() => replan("add")}
+            disabled={busy}
+            title="Add these strategies to what this slave already takes, keeping the rest"
+          >
+            Add to it
+          </button>
+        </div>
+        <p className="muted small">
+          {mode === "replace"
+            ? "This file becomes the whole selection. Any strategy it does not list stops reaching this slave."
+            : "These strategies join what the slave already takes. Nothing else is dropped \u2014 which also means no single file describes this slave afterwards."}
+        </p>
+      </div>
 
       {busy && !plan && <p className="muted small">Reading {fileName}...</p>}
       {err && <div className="banner banner-error">{err}</div>}
@@ -2028,6 +2082,15 @@ function PortfolioImportForm({ slave, onDone }) {
 
             {/* The largest change this can make, and "2 added" understates
                 it: every slave today takes every strategy. */}
+            {/* Shown rather than discovered by pressing Apply: adding to
+                a slave that takes everything would write a selection of
+                just this file, which is the opposite of adding. */}
+            {plan.refused && (
+              <p className="import-warn">
+                <strong>Cannot add to this slave.</strong> {plan.refused}
+              </p>
+            )}
+
             {plan.narrows_from_every_magic && (
               <p className="import-warn">
                 This slave takes <strong>every strategy</strong> today. Applying this
@@ -2053,6 +2116,17 @@ function PortfolioImportForm({ slave, onDone }) {
               values={plan.magics_added}
               empty="none"
             />
+            {/* THE WHOLE BOOK, not the delta. After an additive import no
+                single file describes this slave, so "what does it end up
+                running" is the question left, and the delta cannot answer
+                it. */}
+            {plan.keeps_unmentioned_magics && (
+              <PlanLine
+                label="Takes afterwards"
+                values={plan.selection_after}
+                empty="none"
+              />
+            )}
             {/* Spelled out rather than counted: a strategy this slave
                 stops taking is the change someone most needs to see. */}
             <PlanLine
@@ -2084,8 +2158,16 @@ function PortfolioImportForm({ slave, onDone }) {
           </div>
 
           <div className="form-actions">
-            <button className="btn btn-primary btn-small" onClick={apply} disabled={busy}>
-              {busy ? "Applying..." : "Apply to this slave"}
+            <button
+              className="btn btn-primary btn-small"
+              onClick={apply}
+              disabled={busy || !!plan.refused}
+            >
+              {busy
+                ? "Applying..."
+                : mode === "add"
+                  ? "Add to this slave"
+                  : "Replace this slave's book"}
             </button>
             <span className="muted small">
               Nothing has been written yet. Sizing, routes, masters and every limit on this

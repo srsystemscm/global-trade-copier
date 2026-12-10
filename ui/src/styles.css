@@ -1415,6 +1415,33 @@ code {
   margin-bottom: 8px;
 }
 
+/* Replace or add. Two buttons rather than a select, because the choice
+   changes what the preview below MEANS and should read as a visible
+   position rather than a setting somebody has to go and look at. */
+.import-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.import-mode-choice {
+  display: flex;
+  gap: 6px;
+}
+
+.import-mode p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+/* The chosen one. Bordered rather than filled: the primary action on
+   this form is Apply, and a filled pair here would compete with it. */
+.btn-on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .import-plan-row {
   display: flex;
   align-items: baseline;

@@ -29,11 +29,16 @@ export const api = {
   // DEFAULT: an import replaces that slave's whole strategy selection,
   // so the screen asks what it would change before it changes anything.
   // See docs/portfolio-import.md.
-  importPortfolio: (id, document, dryRun = true) =>
-    request(`/slaves/${id}/import/portfolio?dry_run=${dryRun ? "true" : "false"}`, {
-      method: "POST",
-      body: JSON.stringify(document),
-    }),
+  // `mode` is "replace" (the file IS this slave's book) or "add" (merge
+  // it into what the slave already takes). Replace is the default here
+  // as it is in the hub: a magic the file does not mention is one the
+  // slave stops taking, and that is the reading that cannot quietly
+  // leave a strategy running after it was taken out of the book.
+  importPortfolio: (id, document, dryRun = true, mode = "replace") =>
+    request(
+      `/slaves/${id}/import/portfolio?dry_run=${dryRun ? "true" : "false"}&mode=${mode}`,
+      { method: "POST", body: JSON.stringify(document) },
+    ),
   // Taking it back off. DRY RUN BY DEFAULT like the import, because
   // removing a selection means the slave takes EVERY strategy again --
   // and because the import writes two keys, only one of which is
