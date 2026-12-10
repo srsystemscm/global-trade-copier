@@ -18,7 +18,7 @@ all the time and that machine cannot.
 | Phase | State |
 |---|---|
 | 0 before the box | mostly answered. **Gateway has never prompted for 2FA** on the `DUR314653` paper account (Client Portal does), so hands-off seven days a week looks likely -- unproven across an unattended Sunday boundary, and re-check on a live account. Plan and region not chosen. A second IBKR username is an optional, unconfirmed route. |
-| 1 the instance | not started |
+| 1 the instance | not started. **Plan settled: 4 GB / 2 vCPU** -- no slave terminal runs on this box |
 | 2 autologon | not started |
 | 3 WireGuard | not started |
 | 4 IB Gateway | runs on the production PC on 4002; nothing installed on a VPS |
@@ -34,10 +34,9 @@ live account -- but it does not block the build either way. The tap, if
 it appears, is a push notification approved from the phone rather than
 an RDP session.
 
-The next real step is therefore **Phase 1**: create the instance --
-after settling the slave-terminal question in step 2, which decides
-whether the box is 4 GB or 8 GB and cannot be changed with a slider
-later.
+The next real step is therefore **Phase 1**: create the instance, at
+**4 GB / 2 vCPU**. The slave-terminal question in step 2 is settled --
+none run here.
 
 ### What has changed in the hub since 2026-10-30
 
@@ -129,28 +128,26 @@ session widens the blast radius of every `push.ps1`.
    - **4 GB / 2 vCPU minimum.**
    - **8 GB** if any MT4 slave terminal will ever run here.
 
-   **This is now a live decision, not a hypothetical (2026-12-10).**
-   `mt5-icm-1` and `mt5-dwx-futures-1` are both configured
-   `host: 127.0.0.1` -- their terminals run on whatever box the hub runs
-   on, which today is the production PC. Moving the hub without moving
-   them leaves both pointing at a loopback address with nothing on it.
+   **Settled 2026-12-10 (Chris): 4 GB. No slave terminal runs here.**
 
-   Three ways out, and they size the box differently:
+   - `mt5-icm-1` is a tester and will not be used live.
+   - `mt5-dwx-futures-1` already runs on a VPS of its own and has no
+     future use on the production PC.
+   - No MT4 is being moved, and the production PC does not need to reach
+     the new box at all.
 
-   - **Move the slave terminals here too.** Then **8 GB**, and they are
-     up whenever the box is. This is the only option where those two
-     slaves copy 24/7, which is the whole reason for the move.
-   - **Leave them on the PC and reach them over WireGuard**, changing
-     `host` from `127.0.0.1` to the PC's mesh address. 4 GB is enough.
-     But those slaves are then only live while the PC is, so they are
-     down exactly when the move was supposed to help.
-   - **Accept them being down** and run only the IBKR legs on the VPS.
-     4 GB. Honest, if those two are not carrying real risk yet --
-     `mt5-dwx-futures-1` is paused and has never ACKed, so it may
-     already be in this category.
+   A slave terminal does not need the hub beside it. The hub is ONE
+   process: it connects OUT to each slave's bridge port and the masters
+   dial IN to it. A slave box runs the `SlaveBridge` EA, not a copy of
+   the copier. The only thing that must share the hub's box is IB
+   Gateway, because its API socket has no authentication (see above).
 
-   Decide before picking the plan: Lightsail resizing means a snapshot
-   and a new instance, not a slider.
+   **Follow-up, not a sizing matter:** `mt5-dwx-futures-1` is configured
+   `host: 127.0.0.1, port: 5562` while its terminal is on another box.
+   Nothing listens on 5562 beside the hub, and the adapter has been
+   timing out on POSITIONS every 60s continuously -- which reads as a
+   flaky adapter and is a config pointing at the wrong machine. Its
+   `host` needs to be that terminal's address, mesh or otherwise.
 3. **Region:** match ops_hub (`us-east-2`) so there is one less variable. The
    two boxes do not talk, so this is only about your own RDP latency.
 4. **Optional, and not a prerequisite: a second IBKR username.**
