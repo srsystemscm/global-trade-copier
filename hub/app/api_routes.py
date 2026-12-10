@@ -1078,7 +1078,8 @@ async def patch_slave(slave_id: str, payload: SlaveUpdate, request: Request):
 
 @router.post("/slaves/{slave_id}/import/portfolio")
 async def import_portfolio(
-    slave_id: str, document: Dict[str, Any], request: Request, dry_run: bool = True
+    slave_id: str, document: Dict[str, Any], request: Request, dry_run: bool = True,
+    mode: str = portfolio_import.MODE_REPLACE,
 ):
     """Apply a Portfolio Manager export to this slave.
 
@@ -1091,6 +1092,13 @@ async def import_portfolio(
     taking -- so the question "what would this change" has to be
     answerable without answering it by doing it. The same plan comes back
     either way, so what was approved and what happened are the same words.
+
+    `mode=add` merges instead, for assigning one newly approved strategy
+    to a slave that is already running a book without re-exporting that
+    book and risking a stale copy of it. It stays opt-in, and replace
+    stays the default, because after an additive import no single document
+    describes what the slave takes -- the plan's `selection_after` and the
+    source block's `contributors` are what keep that answerable.
 
     The write goes through patch_slave rather than around it. That route
     validates the selection before anything is stored, updates the bus so
@@ -1109,18 +1117,28 @@ async def import_portfolio(
         # one who can fix it, and "invalid" would send them to the logs.
         raise HTTPException(400, str(exc)) from exc
 
-    plan = portfolio_import.plan(slave.config, portfolio)
+    if mode not in portfolio_import.MODES:
+        raise HTTPException(
+            400, f"mode must be one of {', '.join(portfolio_import.MODES)}")
+
+    plan = portfolio_import.plan(slave.config, portfolio, mode)
     if dry_run:
         return {"applied": False, "plan": plan}
 
     # Read-modify-write: PATCH replaces config_json wholesale, so the new
     # config is this slave's own config with two keys changed.
-    config = portfolio_import.apply(slave.config, portfolio)
+    try:
+        config = portfolio_import.apply(slave.config, portfolio, mode=mode)
+    except ValueError as exc:
+        # The add-onto-everything refusal, in the words the plan already
+        # showed: 400 because the file is fine and the request is not.
+        raise HTTPException(400, str(exc)) from exc
     await patch_slave(slave_id, SlaveUpdate(config=config), request)
     logger.info(
-        "slave=%s imported portfolio %s (%s) rev=%s: %d strategies",
-        slave_id, portfolio.id, portfolio.name, portfolio.revision,
-        len(portfolio.strategies),
+        "slave=%s imported portfolio %s (%s) rev=%s %s: %d strategies, "
+        "selection now %s",
+        slave_id, portfolio.id, portfolio.name, portfolio.revision, mode,
+        len(portfolio.strategies), plan["selection_after"],
     )
     return {"applied": True, "plan": plan}
 

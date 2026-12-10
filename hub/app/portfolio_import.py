@@ -221,6 +221,22 @@ def _text(value: Any) -> Optional[str]:
 # hub read every imported selection as hand-written. A second word for one
 # thing is exactly the drift docs/hub-reporter.md records having already
 # happened once on this endpoint, so the agreed one wins.
+#: How a document is applied to a slave's existing selection.
+#:
+#: REPLACE is the default and the original meaning: the document IS the
+#: slave's book, so a magic it does not mention is one the slave stops
+#: taking. ADD exists because strategies arrive one at a time -- a G1 unit
+#: approved on its own, assigned to a slave that already runs a portfolio
+#: -- and re-exporting the whole book to add one line invites the mistake
+#: of exporting a stale one.
+#:
+#: The cost of ADD is real and is the reason REPLACE stays the default:
+#: after an additive import no single document describes what the slave
+#: takes. `contributors` below is what keeps that answerable.
+MODE_REPLACE = "replace"
+MODE_ADD = "add"
+MODES = (MODE_REPLACE, MODE_ADD)
+
 SOURCE_KIND = "ops_hub_registry"
 
 # Read back as well, so a selection written during that afternoon is still
@@ -228,11 +244,18 @@ SOURCE_KIND = "ops_hub_registry"
 KNOWN_SOURCE_KINDS = (SOURCE_KIND, "portfolio_manager")
 
 
-def source_block(portfolio: Portfolio, now: Optional[float] = None) -> Dict[str, Any]:
+def source_block(portfolio: Portfolio, now: Optional[float] = None,
+                 mode: str = MODE_REPLACE) -> Dict[str, Any]:
     """Where a selection came from, recorded and never acted on."""
     stamp = time.gmtime(now if now is not None else time.time())
     block: Dict[str, Any] = {
         "kind": SOURCE_KIND,
+        # Recorded, because without it an additive import would label the
+        # slave "portfolio X rev N" while it actually holds X plus
+        # whatever else was added -- a provenance that reads as precise
+        # and is wrong. Absent means replace, which is how every selection
+        # written before this reads.
+        "mode": mode,
         # NEW BESIDE THE AGREED FIELDS, and additive: the shape in
         # docs/hub-reporter.md carries the portfolio's NAME and revision,
         # and a name is not a key. Chris asked for one: "the portfolios
@@ -251,7 +274,7 @@ def source_block(portfolio: Portfolio, now: Optional[float] = None) -> Dict[str,
 
 
 def apply(config: Mapping[str, Any], portfolio: Portfolio,
-          now: Optional[float] = None) -> Dict[str, Any]:
+          now: Optional[float] = None, mode: str = MODE_REPLACE) -> Dict[str, Any]:
     """The slave's config with this portfolio's selection on it.
 
     READ-MODIFY-WRITE, because PATCH /slaves/{id} replaces config_json
@@ -259,23 +282,94 @@ def apply(config: Mapping[str, Any], portfolio: Portfolio,
     masters, the roll, the splitter, the chase -- is carried across exactly
     as it was.
 
-    The selection is REPLACED, not merged. A magic the file does not
-    mention is one the slave stops taking, which is the only reading of
-    "this is the portfolio" that cannot quietly leave a strategy running
-    after it was taken out of the book.
+    MODE_REPLACE, the default, REPLACES the selection rather than merging
+    it. A magic the file does not mention is one the slave stops taking,
+    which is the only reading of "this is the portfolio" that cannot
+    quietly leave a strategy running after it was taken out of the book.
+
+    MODE_ADD merges: the strategies in the document are added to what the
+    slave already takes, and a magic in both is updated to the document's
+    scale. For assigning one newly approved strategy to a slave that is
+    already running a book, without re-exporting that book and risking a
+    stale copy of it.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
+
     out = dict(config)
-    out["magic_filter"] = {
-        "allow": [_allow_entry(s, portfolio) for s in portfolio.strategies],
-        "source": source_block(portfolio, now),
-    }
+    entries = [_allow_entry(s, portfolio) for s in portfolio.strategies]
+    scales = {str(s.magic): s.risk_scale for s in portfolio.strategies}
+    source = source_block(portfolio, now, mode)
+
+    if mode == MODE_ADD:
+        held = _selected_magics(config)
+        if held is None:
+            # ADDING TO "EVERYTHING" WOULD NARROW IT TO ONE. The slave
+            # takes every strategy today, so writing a selection of this
+            # document alone is the largest possible restriction wearing
+            # the word "add". Refused rather than guessed at: the caller
+            # means either replace, or a scale with no filter.
+            raise ValueError(
+                "this slave has no strategy selection, so it takes every "
+                "strategy. Adding to that would narrow it to only the "
+                f"{len(portfolio.strategies)} in this file, which is the "
+                "opposite of adding -- import it as a replacement instead."
+            )
+        new_magics = {s.magic for s in portfolio.strategies}
+        # The document's entries win where they overlap, and everything
+        # else the slave already selected is carried across untouched.
+        kept = [e for e in _held_entries(config) if e.get("magic") not in new_magics]
+        entries = kept + entries
+        merged = dict(_scales(config.get("risk_scale_by_magic")))
+        merged.update({s.magic: s.risk_scale for s in portfolio.strategies})
+        scales = {str(m): v for m, v in sorted(merged.items())}
+        # Every import that contributed, so "where did magic 310001 come
+        # from" has an answer after the book is assembled from several.
+        source["contributors"] = _contributors(config) + [
+            {k: v for k, v in source.items()
+             if k in ("portfolio_id", "portfolio", "revision", "imported_at")}
+            | {"magics": sorted(new_magics)}
+        ]
+
+    out["magic_filter"] = {"allow": entries, "source": source}
     # Written for every strategy, 1.0 included: the file is the record of
     # what was decided, and an absent key would make "unscaled on purpose"
     # indistinguishable from "never mentioned".
-    out["risk_scale_by_magic"] = {
-        str(s.magic): s.risk_scale for s in portfolio.strategies
-    }
+    out["risk_scale_by_magic"] = scales
     return out
+
+
+def _held_entries(config: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The slave's current allow entries, as written.
+
+    Read from the config rather than rebuilt from the parsed filter, so a
+    label or a note somebody put on an entry by hand survives an additive
+    import instead of being flattened to a bare magic.
+    """
+    raw = (config.get("magic_filter") or {})
+    allow = raw.get("allow") if isinstance(raw, Mapping) else None
+    out: List[Dict[str, Any]] = []
+    for entry in allow or []:
+        if isinstance(entry, Mapping) and entry.get("magic") is not None:
+            out.append(dict(entry))
+        elif isinstance(entry, int):
+            out.append({"magic": entry})
+    return out
+
+
+def _contributors(config: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """What previous imports contributed, for an additive one to extend."""
+    previous = _previous_import(config)
+    raw = (config.get("magic_filter") or {})
+    source = raw.get("source") if isinstance(raw, Mapping) else None
+    if isinstance(source, Mapping) and isinstance(source.get("contributors"), list):
+        return [dict(c) for c in source["contributors"] if isinstance(c, Mapping)]
+    if previous is None:
+        return []
+    # A selection imported before contributors existed: one contributor,
+    # credited with every magic the slave takes today.
+    held = _selected_magics(config)
+    return [dict(previous) | {"magics": sorted(held) if held else []}]
 
 
 def _allow_entry(strategy: Strategy, portfolio: Portfolio) -> Dict[str, Any]:
@@ -292,15 +386,30 @@ def _allow_entry(strategy: Strategy, portfolio: Portfolio) -> Dict[str, Any]:
     return entry
 
 
-def plan(config: Mapping[str, Any], portfolio: Portfolio) -> Dict[str, Any]:
+def plan(config: Mapping[str, Any], portfolio: Portfolio,
+         mode: str = MODE_REPLACE) -> Dict[str, Any]:
     """What applying this would change, for someone about to decide.
 
     Returned for a dry run and again for the real thing, so what was
     approved and what happened are the same words.
+
+    An ADDITIVE plan reports `selection_after` -- the whole book, not the
+    delta. After an additive import no single document describes what the
+    slave takes, so a preview showing only what this file adds would be
+    accurate and useless: the question the operator has is what the slave
+    ends up running.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
+
     before_scales = _scales(config.get("risk_scale_by_magic"))
     before_magics = _selected_magics(config)
-    after_magics = set(portfolio.magics)
+    if mode == MODE_ADD:
+        # Not an error here: plan() is what the UI calls to SHOW the
+        # refusal apply() would raise, so it has to survive the case.
+        after_magics = set(portfolio.magics) | set(before_magics or ())
+    else:
+        after_magics = set(portfolio.magics)
 
     changed: List[Dict[str, Any]] = []
     unchanged = 0
@@ -317,6 +426,20 @@ def plan(config: Mapping[str, Any], portfolio: Portfolio) -> Dict[str, Any]:
             unchanged += 1
 
     return {
+        "mode": mode,
+        # Spelled out rather than left for the caller to infer from mode:
+        # the two modes differ in what they do to the magics NOT in the
+        # file, which is exactly what a reader is deciding about.
+        "keeps_unmentioned_magics": mode == MODE_ADD,
+        # Only ADD can be refused for the state the slave is in, and the
+        # UI needs to say so before the button is pressed rather than
+        # after. See apply().
+        "refused": (
+            "this slave takes every strategy, so adding would narrow it to "
+            "only this file -- import it as a replacement instead"
+            if mode == MODE_ADD and before_magics is None else None
+        ),
+        "selection_after": sorted(after_magics),
         "portfolio": {
             "id": portfolio.id,
             "name": portfolio.name,
@@ -330,7 +453,7 @@ def plan(config: Mapping[str, Any], portfolio: Portfolio) -> Dict[str, Any]:
         # None means the slave takes every strategy today, which is not the
         # same as taking none of them -- and an import narrows it to a list
         # for the first time, which is the largest change this can make.
-        "narrows_from_every_magic": before_magics is None,
+        "narrows_from_every_magic": before_magics is None and mode == MODE_REPLACE,
         "scales_changed": changed,
         "unchanged": unchanged,
         "replaces_import": _previous_import(config),
