@@ -8,6 +8,60 @@ Written 2026-10-30, for the IBKR paper leg (`DUR314653`).
 > predates the IBKR work and is *not* what this runbook uses. Ignore it, or
 > delete it once this is proven.
 
+## Status -- 2026-12-10
+
+Marked so this reads as a live checklist rather than a one-time write-up.
+**The box does not exist yet**: everything below runs on Chris's
+production PC, which is the reason for the move -- the engine has to run
+all the time and that machine cannot.
+
+| Phase | State |
+|---|---|
+| 0 before the box | **BLOCKED** -- the 2FA question is unanswered, and it decides whether this is hands-off at all. Plan and region not chosen. |
+| 1 the instance | not started |
+| 2 autologon | not started |
+| 3 WireGuard | not started |
+| 4 IB Gateway | runs on the production PC on 4002; nothing installed on a VPS |
+| 5 IBC | not started -- no IBC on this machine |
+| 6 the hub | runs on the production PC from the repo checkout; four steps below have changed since this was written |
+| 7 heartbeat | not started. **The snippet below had the wrong port** -- fixed |
+| 8 verification | steps 1-3 effectively proven on the production PC, never on a VPS. Step 4 (reboot with a position open) and step 5 (a real 17:15 restart) remain unproven anywhere |
+
+**Answer Phase 0 step 1 first.** If IBKR Mobile 2FA is on, "The weekly
+tap" below is unavoidable and the box is hands-off for six days a week,
+not seven. That may change what is being built toward, so it is worth
+settling before an instance exists.
+
+### What has changed in the hub since 2026-10-30
+
+Four of these matter to an unattended box and none existed when this
+runbook was written:
+
+- A slave whose broker is not reachable at startup is now RETRIED every
+  60s, forever, instead of being left out until someone restarts the hub
+  (`33072ec`, codex L-42). On a box where Gateway and the hub both start
+  at logon, the hub winning that race is the normal case, not an edge
+  one -- this phase used to end with two live accounts uncopied.
+- The master bridge is **1.10**. Below 1.09 a leaked ZeroMQ reference
+  count could brick a master permanently across reboots, curable only by
+  clearing MT4 global variables by hand (codex L-39). Deploy 1.10 to
+  every master box before they are unattended.
+- The contract roll has a calendar floor (`days_before_expiry`). Without
+  it, a stalled volume feed means nothing rolls and a position reaches
+  expiry (codex A-25).
+- A rolled position keeps a stop it can survive (codex L-41).
+
+Also now true, and not in the steps below:
+
+- **The hub answers on 8010, not 8000.** `hub/.env` sets
+  `TC_HTTP_PORT=8010`.
+- **The UI is built output.** `ui/dist` is untracked, so the box needs
+  `cd ui; npm run build` or it serves nothing.
+- `hub/.env` also moves the database and log off any synced folder:
+  `TC_DB_PATH`, `TC_LOG_DIR`.
+
+---
+
 ## Why these two live on one box
 
 IB Gateway's API socket has **no authentication**. Its only controls are
@@ -213,6 +267,37 @@ second place to look when something breaks.
    `hub/app/main.py:75` hardcodes CORS to `localhost:5173`; fine through a
    tunnel, but it must become configurable before the UI gets a real hostname.
 
+7. **Build the UI.** The hub serves `ui/dist`, which is NOT tracked, so a
+   fresh clone has no UI at all:
+
+   ```
+   cd ui
+   npm install
+   npm run build
+   ```
+
+   Repeat after any change under `ui/src`, or the hub keeps serving the
+   previous build and the change looks like it did nothing.
+
+8. **Set the port and the data paths** in the same `hub\.env` as step 3:
+
+   ```
+   TC_HTTP_PORT=8010
+   TC_DB_PATH=C:/GTC/data/tradecopier.db
+   TC_LOG_DIR=C:/GTC/logs
+   ```
+
+   8010 rather than the 8000 default because the dashboard and every
+   runbook step expect it. The database and log go outside the repo and
+   outside any synced folder: a file copied mid-write is a known way to
+   get lock stalls and corruption, and that file is the record of every
+   open position. Create `C:/GTC/data` and `C:/GTC/logs` first.
+
+9. Per slave with the roll enabled, set `contract_roll.days_before_expiry`.
+   Without it the roll has no floor: if volume figures stop arriving,
+   nothing rolls and the position reaches expiry. The hub logs this once
+   per process when it is missing.
+
 ## Phase 7 -- heartbeat
 
 Nothing running on this box can report its own death. Use the pattern
@@ -227,13 +312,18 @@ listening and the hub answers `/status`:
 
 ```powershell
 $gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8000/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
+$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
 if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 }
 ```
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
 images ship, and PS7-only syntax has silently broken restart tracking in this
 fleet before.
+
+**The port above was 8000 until 2026-12-10.** `hub/.env` sets
+`TC_HTTP_PORT=8010`, so the check would have failed on a correctly
+running hub -- and a heartbeat that cannot go green is worse than none,
+because the alert it raises is about itself.
 
 ## Phase 8 -- verification
 
