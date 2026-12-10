@@ -17,7 +17,7 @@ all the time and that machine cannot.
 
 | Phase | State |
 |---|---|
-| 0 before the box | **BLOCKED** -- the 2FA question is unanswered, and it decides whether this is hands-off at all. Plan and region not chosen. |
+| 0 before the box | **BLOCKED** -- the 2FA question is unanswered, and it decides whether a weekly tap is needed. Plan and region not chosen. A second IBKR username is listed as an optional route and is unconfirmed. |
 | 1 the instance | not started |
 | 2 autologon | not started |
 | 3 WireGuard | not started |
@@ -31,6 +31,11 @@ all the time and that machine cannot.
 tap" below is unavoidable and the box is hands-off for six days a week,
 not seven. That may change what is being built toward, so it is worth
 settling before an instance exists.
+
+It does not block the build either way. The tap is a push notification
+approved from the phone, not an RDP session, and Phase 0 step 4 covers
+the optional second username that would also let the phone be used for
+looking at positions.
 
 ### What has changed in the hub since 2026-10-30
 
@@ -102,6 +107,38 @@ session widens the blast radius of every `push.ps1`.
    - **8 GB** if any MT4 slave terminal will ever run here.
 3. **Region:** match ops_hub (`us-east-2`) so there is one less variable. The
    two boxes do not talk, so this is only about your own RDP latency.
+4. **Optional, and not a prerequisite: a second IBKR username.**
+
+   IBKR allows one active brokerage session per username, so opening the
+   IBKR Mobile app *to trade or browse positions* with the Gateway's
+   login disconnects Gateway and stops the copier. A free secondary
+   username, created in Client Portal under
+   Settings > User Settings > Users & Access Rights, separates them: one
+   login used only by Gateway and IBC, the other on your phone.
+
+   **UNCONFIRMED** -- taken from research Chris brought on 2026-12-10,
+   not verified against Client Portal, and IBKR's rules here change.
+   Confirm before relying on it.
+
+   **If it does not pan out, the deployment still works.** Approving a
+   2FA prompt is not a session: IB Key authentication and the IBKR
+   Mobile trading app are different things. IBC supplies the credentials
+   and the weekly login sends an IB Key push to approve with one tap --
+   see "The weekly tap". What you lose without a second username is
+   only the ability to browse positions on your phone while the copier
+   runs; you do not lose hands-off operation, and you do not have to RDP
+   in on Sundays except when the re-login fails, which Phase 7's
+   heartbeat is there to tell you.
+
+   **If you do split them, the API login keeps the market data
+   subscriptions.** They attach to usernames, not accounts. The hub
+   prices every limit order through `get_quote` and sizes every leg from
+   `get_price_history`, so a Gateway login without data refuses signals
+   it cannot price -- and that failure looks exactly like the one seen on
+   2026-11-15, when IBKR's usfuture data farm went inactive mid-session
+   and every later ETH signal produced no IBKR leg, the copier behaving
+   correctly with no way to say why. Verify the subscriptions after
+   splitting, not before.
 
 ## Phase 1 -- the instance
 
@@ -157,6 +194,11 @@ nothing. A WireGuard mesh keeps public ingress at zero.
    `ListenPort = 51820` and the static IP. Masters dial out with
    `PersistentKeepalive = 25`.
 4. Verify with `ping 10.8.0.1` from a master box **before** touching the EAs.
+5. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
+   Then RDP rides the VPN instead of an allowlisted public port, which is
+   what lets Phase 1's firewall stay closed to 3389 from everywhere but
+   the mesh. A mobile RDP client is enough to restart the hub or read the
+   log; nothing on the box needs a public hostname.
 
 Then the master EAs point at `10.8.0.1:5555` / `:5557`, and the hub binds to
 the WireGuard address only (Phase 6).
