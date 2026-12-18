@@ -418,8 +418,8 @@ listening and the hub answers `/status`:
 
 ```powershell
 $gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
-if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 }
+$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200 } catch { $false }
+if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 -UseBasicParsing }
 ```
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
@@ -430,6 +430,18 @@ fleet before.
 `TC_HTTP_PORT=8010`, so the check would have failed on a correctly
 running hub -- and a heartbeat that cannot go green is worse than none,
 because the alert it raises is about itself.
+
+**`-UseBasicParsing` was missing until 2026-12-18**, found on the first
+real VPS. Without it, `Invoke-WebRequest` on Windows Server tries to use
+the Internet Explorer engine and asks:
+
+    Security Warning: Script Execution Risk
+    Do you want to continue? [Y] Yes [A] Yes to All [N] No ...
+
+A scheduled task is non-interactive, so nothing answers it -- the check
+never returns true, the ping never fires, and healthchecks.io reports a
+dead box that is running perfectly. The same failure as the wrong port,
+by a different route, in the same four lines.
 
 ## Phase 8 -- verification
 
