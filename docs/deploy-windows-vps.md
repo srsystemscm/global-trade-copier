@@ -317,6 +317,21 @@ IBC supplies the credentials Gateway asks for and handles its dialogs.
 
 ## Phase 6 -- the hub
 
+**`scripts\bootstrap-vps.ps1` does steps 1-3 and 7-8 of this phase**, and
+is idempotent, so a re-run after a failure resumes and a re-run after a
+`git pull` is the upgrade path:
+
+```
+.\scripts\bootstrap-vps.ps1 -Port 8010
+.\scripts\bootstrap-vps.ps1 -BindHost 10.8.0.1    # after Phase 3
+```
+
+It creates the data directories, builds the venv, installs the
+requirements plus `ib_async`, writes `hub\.env` if absent (never over an
+existing one), and builds the UI. It does not install Python, Node,
+Gateway, IBC or WireGuard, and it does not create the scheduled task.
+The steps below are still the reference for what it is doing.
+
 Run the hub as a **scheduled task in the same session**, not a Windows
 service. A service would survive the session dying -- but a dead session
 means Gateway is dead too, so that independence buys nothing and costs you a
