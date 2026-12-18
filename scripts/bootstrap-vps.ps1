@@ -67,12 +67,25 @@ else {
 
 Step 'dependencies'
 & $vpy -m pip install --quiet --upgrade pip
-& $vpy -m pip install --quiet -r (Join-Path $hub 'requirements.txt')
+# -c constraints.txt, NOT just -r. requirements.txt pins what the hub
+# installs; constraints.txt pins the full resolved set including the
+# transitives, and the comment at the top of requirements.txt is about
+# exactly this machine: a clean box resolved anyio 4.16 against 4.14 and
+# fastapi 0.162 against 0.139, and the suite hung until CI timed out. A
+# VPS is a clean box, and nothing there would have said so.
+$req  = Join-Path $hub 'requirements.txt'
+$cons = Join-Path $hub 'constraints.txt'
+if (-not (Test-Path $cons)) { throw "missing $cons -- do not install without it" }
+& $vpy -m pip install --quiet -r $req -c $cons
 # ib_async is commented out of requirements.txt on purpose -- the adapter
-# lazy-imports it so non-IBKR deployments do not need it -- so it is
-# installed explicitly here.
-& $vpy -m pip install --quiet ib_async
-Ok 'requirements + ib_async'
+# lazy-imports it, so a deployment with no IBKR slave should not install
+# it -- which makes this the one package an IBKR box adds by hand.
+#
+# UNVERSIONED HERE ON PURPOSE: constraints.txt already pins it (2.1.0 at
+# the time of writing), so the version lives in one place and a bump
+# there is picked up without editing this script.
+& $vpy -m pip install --quiet ib_async -c $cons
+Ok 'requirements + constraints + ib_async'
 
 # --- 4. the .env --------------------------------------------------------
 # Gitignored, so a clone never has one. Written only if absent: an
