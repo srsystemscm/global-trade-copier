@@ -113,7 +113,21 @@ if (Test-Path $envFile) {
         # step, and it fails at boot if WireGuard is not up yet.
         $lines += "TC_ZMQ_BIND_HOST=$BindHost"
     }
-    Set-Content -Path $envFile -Value $lines -Encoding utf8
+    # NO BOM. `Set-Content -Encoding utf8` on PowerShell 5.1 -- which is
+    # what the Lightsail Windows images ship -- writes UTF-8 WITH a byte
+    # order mark, and python-dotenv hands the first key over complete
+    # with it. pydantic then rejects the settings outright:
+    #
+    #     ValidationError: 1 validation error for Settings
+    #     \ufefftc_http_port
+    #       Extra inputs are not permitted
+    #
+    # The hub exits before it binds anything, and the error names a field
+    # that looks almost right, which is the slowest kind to read. .NET's
+    # UTF8Encoding($false) is the BOM-less one; ASCII would also do, but
+    # this keeps a non-ASCII path working.
+    [System.IO.File]::WriteAllLines(
+        $envFile, $lines, (New-Object System.Text.UTF8Encoding $false))
     Ok "wrote .env (port $Port, db $dbPath)"
     if ($BindHost -eq '') {
         Warn 'TC_ZMQ_BIND_HOST not set: ZMQ binds every interface. Set it to the'
