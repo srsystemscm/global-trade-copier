@@ -134,6 +134,19 @@ if (Test-Path $envFile) {
         Warn 'WireGuard address once Phase 3 is up -- the firewall is the only'
         Warn 'authentication these ports have.'
     }
+    # Named because they are SILENT when absent. Both are safety or
+    # reporting features that simply do not run, and the only sign of it
+    # is one INFO line at startup for the first and nothing at all for the
+    # second. Found missing on the first VPS after the hub was already up
+    # and copying.
+    Warn ''
+    Warn 'NOT WRITTEN, because they are secrets -- copy them from the old .env:'
+    Warn '  TC_FLEX_TOKEN / TC_FLEX_QUERY_ID   the daily reconciliation against'
+    Warn '      IBKR''s own end-of-day statement. Without them there is no'
+    Warn '      independent record to check the registry against.'
+    Warn '  ODH_COPIER_KEY (environment, not this file) plus enabled:true in'
+    Warn '      hub\config\hub_reporter.json -- without it nothing reaches'
+    Warn '      ops_hub and this copier never appears there.'
 }
 
 # --- 5. the UI ----------------------------------------------------------
@@ -161,7 +174,11 @@ Write-Host @"
     - the scheduled task        Phase 6 step 5: At log on, same user,
                                 $vpy run.py, working dir $hub
     - the reporter key          set ODH_COPIER_KEY in the environment rather
-                                than editing hub\config\hub_reporter.json
+                                than editing hub\config\hub_reporter.json,
+                                and flip enabled:true there
+    - the Flex credentials      TC_FLEX_TOKEN and TC_FLEX_QUERY_ID in .env, or
+                                the daily check against IBKR's own statement
+                                does not run and says so only once
     - THE SLAVES                they live in the database, not in git. A fresh
                                 one is seeded with DEMO rows. Copy
                                 tradecopier.db from the old box, or rebuild
