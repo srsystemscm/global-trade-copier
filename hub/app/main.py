@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from app.config import HUB_ROOT, settings
 from app.db import init_db
-from app.engine_manager import start_engines, stop_engine
+from app.engine_manager import StartupRetry, start_engines, stop_engine
 from app.events import EventBus
 from app.flex_reconcile import FlexReconciler
 from app.hub_reporter import HubReporter
@@ -19,7 +19,7 @@ from app.notifier import Notifier
 from app.schwab_routes import router as schwab_router
 from app.signal_bus import SignalBus
 from app.slaves import load_enabled_slaves, seed_slaves_if_empty
-from app.watchdog import MasterWatchdog
+from app.watchdog import ConsumeWatchdog, MasterWatchdog
 from app.ws_routes import router as ws_router
 from app.zmq_receiver import ZmqReceiver
 
@@ -50,7 +50,13 @@ async def lifespan(app: FastAPI):
     )
     master_watchdog.start()
 
-    engines = await start_engines(load_enabled_slaves(), bus, events, notifier)
+    # `unstarted` collects the slaves whose brokers were not reachable, for
+    # StartupRetry below. The hub must finish starting either way: it has to
+    # serve /status and run every slave whose broker IS up, so waiting here
+    # for a closed IB Gateway would trade one outage for a worse one.
+    unstarted: list = []
+    engines = await start_engines(
+        load_enabled_slaves(), bus, events, notifier, failed=unstarted)
 
     # The broker's own end-of-day record, checked against this hub's
     # registry on a daily schedule. Inert unless a Flex token and query are
@@ -67,6 +73,26 @@ async def lifespan(app: FastAPI):
     app.state.flex = flex
     app.state.start_time = START_TIME
 
+    # Appends to `engines`, which is the same object as app.state.engines,
+    # so a slave that starts late is visible to the API and torn down with
+    # the rest. Does nothing when every slave started.
+    startup_retry = StartupRetry(
+        unstarted, engines, bus, events, notifier,
+        interval=settings.startup_retry_seconds,
+    )
+    startup_retry.start()
+    app.state.startup_retry = startup_retry
+
+    # Watches that each engine is still DRAINING its queue, which no
+    # other check covered: SlaveWatchdog watches the adapter and
+    # MasterWatchdog watches the feed, and on 2026-11-16 four consume
+    # loops died while both of those stayed green. Reads app.state for
+    # the same reason the reporter does -- POST /slaves adds engines
+    # after this point.
+    consume_watchdog = ConsumeWatchdog(app.state, events, notifier)
+    consume_watchdog.start()
+    app.state.consume_watchdog = consume_watchdog
+
     # Last, and reading app.state rather than holding its own copy: the
     # engines list grows while the copier runs (POST /slaves), and a
     # snapshot built from a list captured here would stop mentioning new
@@ -79,9 +105,13 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("shutting down trade copier hub")
+    # FIRST, before the engines are torn down: it appends to that list, and
+    # a retry succeeding mid-shutdown would leave an engine nobody stops.
+    await startup_retry.stop()
     # Stopped first, so a report in flight cannot be holding the event bus
     # open while the engines are being torn down beneath it.
     await reporter.stop()
+    await consume_watchdog.stop()
     await flex.stop()
     await master_watchdog.stop()
     for engine in engines:

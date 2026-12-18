@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     # back, so the schedule has to outlast that -- otherwise every scheduled
     # restart reports as an outage. 5s doubling to a 60s ceiling over 8
     # attempts spans ~5 minutes.
+    # A slave whose broker was not up when the hub started is retried on
+    # this interval, forever, until it connects. Not bounded: giving up
+    # means running blind on that account until somebody notices and
+    # restarts the hub, and the whole point is that nobody is watching at
+    # boot. 0 disables the retry and restores the old behaviour.
+    startup_retry_seconds: float = 60.0
+
     session_recovery_max_attempts: int = 8
     session_recovery_base_delay: float = 5.0
     session_recovery_max_delay: float = 60.0

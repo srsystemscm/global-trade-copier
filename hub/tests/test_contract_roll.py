@@ -5,9 +5,11 @@ one contract month apart, so rolling the front position first would land it on
 the month the next strategy still holds -- and on a netting account they merge,
 which defeats the separation exactly when it matters.
 """
+import datetime
+
 import pytest
 
-from app.contract_roll import roll_sequence, volume_crossover
+from app.contract_roll import expiry_backstop, roll_sequence, volume_crossover
 
 
 # --- trigger: volume crossover --------------------------------------------
@@ -76,3 +78,71 @@ def test_single_position_is_unchanged():
 
 def test_empty_is_fine():
     assert roll_sequence([]) == []
+
+
+# --- the calendar floor under the volume trigger ------------------------
+#
+# volume_crossover answers "don't roll" to missing figures, which is right
+# for one check and the same answer forever if the data never comes. A
+# position that never rolls reaches expiry and the broker settles it.
+
+
+def _days_out(n):
+    """An expiry n days from a fixed today, in IBKR's YYYYMMDD."""
+    today = datetime.date(2026, 11, 30)
+    return (today + datetime.timedelta(days=n)).strftime("%Y%m%d"), today
+
+
+def test_outside_the_window_it_does_not_fire():
+    expiry, today = _days_out(30)
+    assert not expiry_backstop(expiry, today, 5).should_roll
+
+
+def test_inside_the_window_it_rolls():
+    expiry, today = _days_out(3)
+    d = expiry_backstop(expiry, today, 5)
+    assert d.should_roll
+    assert "3 day(s) away" in d.reason
+
+
+def test_the_boundary_day_rolls():
+    """At or inside, not strictly inside: a limit that excludes its own
+    last day is a limit nobody can rely on."""
+    expiry, today = _days_out(5)
+    assert expiry_backstop(expiry, today, 5).should_roll
+
+
+def test_an_expiry_already_past_rolls():
+    expiry, today = _days_out(-1)
+    assert expiry_backstop(expiry, today, 5).should_roll
+
+
+def test_no_backstop_configured_never_fires():
+    """How every config written before this reads."""
+    expiry, today = _days_out(0)
+    for days in (None, 0):
+        d = expiry_backstop(expiry, today, days)
+        assert not d.should_roll
+        assert "no expiry backstop" in d.reason
+
+
+def test_a_missing_expiry_cannot_be_second_guessed():
+    _, today = _days_out(0)
+    d = expiry_backstop(None, today, 5)
+    assert not d.should_roll
+    assert "no contract expiry recorded" in d.reason
+
+
+def test_an_unreadable_expiry_is_named_not_guessed():
+    """Rolling early on a misread date pays the spread twice, and would do
+    it on a schedule."""
+    _, today = _days_out(0)
+    d = expiry_backstop("Z6", today, 5)
+    assert not d.should_roll
+    assert "not a date this can read" in d.reason
+
+
+def test_a_dated_expiry_with_a_time_suffix_still_parses():
+    """IBKR sometimes appends one; only the date decides."""
+    today = datetime.date(2026, 11, 30)
+    assert expiry_backstop("20261203 14:30:00", today, 5).should_roll
