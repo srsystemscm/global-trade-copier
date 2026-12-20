@@ -241,9 +241,59 @@ nothing. A WireGuard mesh keeps public ingress at zero.
 
 3. This box is the only peer needing a stable endpoint; give it
    `ListenPort = 51820` and the static IP. Masters dial out with
-   `PersistentKeepalive = 25`.
-4. Verify with `ping 10.8.0.1` from a master box **before** touching the EAs.
-5. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
+   `PersistentKeepalive = 25`. **Without `ListenPort`, WireGuard binds a
+   random port** -- which dials out perfectly well and cannot be dialled
+   into, with no error anywhere.
+4. **Open UDP 51820 twice.** In Lightsail's firewall (source `0.0.0.0/0` --
+   it refuses an empty source, and WireGuard's own crypto is the auth), *and*
+   in Windows Firewall on this box:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'WireGuard inbound 51820' -Direction Inbound -Protocol UDP -LocalPort 51820 -Action Allow -Profile Any
+   ```
+
+   WireGuard's WFP filter does **not** cover this. Missing it cost an hour on
+   2026-12-20: both ends reported "active", the master's `sent` climbed, and
+   the hub received nothing at all.
+5. Admit the ZMQ ports from the mesh only:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'GTC ZMQ from mesh' -Direction Inbound -Protocol TCP -LocalPort 5555,5557 -RemoteAddress 10.8.0.0/24 -Action Allow -Profile Any
+   ```
+
+6. **Verify with `wg show` at BOTH ends -- not ping.** Windows Server drops
+   inbound ICMP by default, so a working tunnel times out exactly like a dead
+   one: the ping measures the firewall, not the tunnel.
+
+   ```powershell
+   & 'C:\Program Files\WireGuard\wg.exe' show
+   ```
+
+   Each end's peer must show a `latest handshake` and non-zero transfer in
+   both directions. One end's `sent` climbing while the other shows no
+   endpoint and no transfer means the packets either are not arriving
+   (firewall) or are arriving and being rejected -- a stale peer `PublicKey`,
+   which is silent. Check each `[Peer] PublicKey` against the *other*
+   machine's `interface: public key` from `wg show`, not against a value
+   pasted somewhere earlier.
+
+   Then the check that matters, from a master box:
+
+   ```powershell
+   Test-NetConnection 10.8.0.1 -Port 5555; Test-NetConnection 10.8.0.1 -Port 5557
+   ```
+
+7. **Confirm the tunnels start themselves**, on every peer:
+
+   ```powershell
+   Get-Service -Name 'WireGuardTunnel$*' | Select-Object Name, Status, StartType
+   ```
+
+   `StartType` must be `Automatic`. The UI window can be closed -- the tunnel
+   runs as a service -- but a tunnel that needs a click after a reboot is the
+   same failure class as missing autologon, and presents as a hub that runs
+   perfectly and hears nothing.
+8. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
    Then RDP rides the VPN instead of an allowlisted public port, which is
    what lets Phase 1's firewall stay closed to 3389 from everywhere but
    the mesh. A mobile RDP client is enough to restart the hub or read the
@@ -257,7 +307,9 @@ the WireGuard address only (Phase 6).
 1. Install the **stable** IB Gateway build (not latest).
 2. **Log in once by hand** in paper mode, so the settings directory exists.
 3. Configure -> **API -> Settings**:
-   - `Enable ActiveX and Socket Clients` -- **on**
+   - `Enable ActiveX and Socket Clients` -- **on**. Recent Gateway builds
+     (10.51 seen here) drop this checkbox: the API is always on in Gateway.
+     Its absence is not a fault; don't hunt for it.
    - `Socket port` -- **4002** (paper; 4001 is live)
    - `Trusted IPs` -- **`127.0.0.1`** only
    - `Read-Only API` -- **off** (the copier places orders)
@@ -280,6 +332,27 @@ the WireGuard address only (Phase 6).
    ```
 
    It must show `127.0.0.1:4002`, never `0.0.0.0:4002`.
+
+   **Gateway may refuse to honour this.** On 2026-12-20, build 10.51 kept
+   binding `0.0.0.0:4002` through ticking *Allow connections from localhost
+   only*, OK, a clean **Close** from Gateway's own menu (it has no File ->
+   Exit), and a relaunch. Don't keep chasing it -- get the same outcome from
+   the OS, where it is verifiable and a Gateway profile reset cannot undo it:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'Block inbound IBKR API except localhost' -Direction Inbound -LocalPort 4002 -Protocol TCP -Action Block -RemoteAddress Any -Profile Any
+   New-NetFirewallRule -DisplayName 'Allow inbound IBKR API from localhost' -Direction Inbound -LocalPort 4002 -Protocol TCP -Action Allow -RemoteAddress 127.0.0.1 -Profile Any
+   ```
+
+   Windows evaluates Allow before Block on the same port, so the hub's
+   loopback connection works and everything else is refused.
+
+   Note also that 4002 opens only **after** the login completes, 30-60s
+   after launch. Checking too early shows nothing and looks like failure --
+   confirm Gateway says *connected* first. `Get-Process java* | Select-Object
+   Id, StartTime` tells you whether a relaunch actually replaced the process:
+   the same PID means IBC found one already running and exited, so nothing
+   you changed has been applied.
 
 ## Phase 5 -- IBC
 
@@ -418,8 +491,8 @@ listening and the hub answers `/status`:
 
 ```powershell
 $gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
-if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 }
+$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200 } catch { $false }
+if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 -UseBasicParsing }
 ```
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
@@ -430,6 +503,18 @@ fleet before.
 `TC_HTTP_PORT=8010`, so the check would have failed on a correctly
 running hub -- and a heartbeat that cannot go green is worse than none,
 because the alert it raises is about itself.
+
+**`-UseBasicParsing` was missing until 2026-12-18**, found on the first
+real VPS. Without it, `Invoke-WebRequest` on Windows Server tries to use
+the Internet Explorer engine and asks:
+
+    Security Warning: Script Execution Risk
+    Do you want to continue? [Y] Yes [A] Yes to All [N] No ...
+
+A scheduled task is non-interactive, so nothing answers it -- the check
+never returns true, the ping never fires, and healthchecks.io reports a
+dead box that is running perfectly. The same failure as the wrong port,
+by a different route, in the same four lines.
 
 ## Phase 8 -- verification
 

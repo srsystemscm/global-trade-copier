@@ -113,13 +113,40 @@ if (Test-Path $envFile) {
         # step, and it fails at boot if WireGuard is not up yet.
         $lines += "TC_ZMQ_BIND_HOST=$BindHost"
     }
-    Set-Content -Path $envFile -Value $lines -Encoding utf8
+    # NO BOM. `Set-Content -Encoding utf8` on PowerShell 5.1 -- which is
+    # what the Lightsail Windows images ship -- writes UTF-8 WITH a byte
+    # order mark, and python-dotenv hands the first key over complete
+    # with it. pydantic then rejects the settings outright:
+    #
+    #     ValidationError: 1 validation error for Settings
+    #     \ufefftc_http_port
+    #       Extra inputs are not permitted
+    #
+    # The hub exits before it binds anything, and the error names a field
+    # that looks almost right, which is the slowest kind to read. .NET's
+    # UTF8Encoding($false) is the BOM-less one; ASCII would also do, but
+    # this keeps a non-ASCII path working.
+    [System.IO.File]::WriteAllLines(
+        $envFile, $lines, (New-Object System.Text.UTF8Encoding $false))
     Ok "wrote .env (port $Port, db $dbPath)"
     if ($BindHost -eq '') {
         Warn 'TC_ZMQ_BIND_HOST not set: ZMQ binds every interface. Set it to the'
         Warn 'WireGuard address once Phase 3 is up -- the firewall is the only'
         Warn 'authentication these ports have.'
     }
+    # Named because they are SILENT when absent. Both are safety or
+    # reporting features that simply do not run, and the only sign of it
+    # is one INFO line at startup for the first and nothing at all for the
+    # second. Found missing on the first VPS after the hub was already up
+    # and copying.
+    Warn ''
+    Warn 'NOT WRITTEN, because they are secrets -- copy them from the old .env:'
+    Warn '  TC_FLEX_TOKEN / TC_FLEX_QUERY_ID   the daily reconciliation against'
+    Warn '      IBKR''s own end-of-day statement. Without them there is no'
+    Warn '      independent record to check the registry against.'
+    Warn '  ODH_COPIER_KEY (environment, not this file) plus enabled:true in'
+    Warn '      hub\config\hub_reporter.json -- without it nothing reaches'
+    Warn '      ops_hub and this copier never appears there.'
 }
 
 # --- 5. the UI ----------------------------------------------------------
@@ -147,7 +174,11 @@ Write-Host @"
     - the scheduled task        Phase 6 step 5: At log on, same user,
                                 $vpy run.py, working dir $hub
     - the reporter key          set ODH_COPIER_KEY in the environment rather
-                                than editing hub\config\hub_reporter.json
+                                than editing hub\config\hub_reporter.json,
+                                and flip enabled:true there
+    - the Flex credentials      TC_FLEX_TOKEN and TC_FLEX_QUERY_ID in .env, or
+                                the daily check against IBKR's own statement
+                                does not run and says so only once
     - THE SLAVES                they live in the database, not in git. A fresh
                                 one is seeded with DEMO rows. Copy
                                 tradecopier.db from the old box, or rebuild
