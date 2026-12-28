@@ -31,14 +31,29 @@
     A Gateway that is present but not yet listening is treated as STILL
     STARTING and left alone, because login takes 30-60 seconds and
     launching a second IBC on top of it is worse than waiting. Past
-    -StaleMinutes it is instead reported as stuck. Restarting a stuck one
-    is opt-in (-RestartStale) rather than the default: Gateway may be
-    sitting on a 2FA prompt that a person intends to answer, and killing
-    it then would take away the session they were about to rescue.
+    -StaleMinutes it is stuck, and IS restarted.
+
+    That default was originally off, on the reasoning that Gateway might
+    be holding a 2FA prompt a person intends to answer. It cost six days:
+    from 2026-12-20 to 12-27 this script ran every five minutes against a
+    Gateway that was present and not serving, and declined to act each
+    time, exactly as written. Nobody answers a prompt on a box nobody is
+    looking at, so "wait for a human" resolved to "stay down forever".
+    Pass -RestartStale:$false on a box someone actually sits at.
+
+    The two uncertainties pull opposite ways, which is the subtle part.
+    For KILLING, an unidentifiable java.exe must be left alone. For
+    STARTING, the same unidentifiable process must BLOCK a launch, since
+    IBKR allows one session per username and a duplicate login
+    disconnects the one the hub is using.
+
+    Everything it decides goes to -LogPath, because a scheduled task's
+    stdout goes nowhere and a guard whose decisions are invisible is
+    indistinguishable from one that is not running.
 
 .EXAMPLE
     .\ensure-gateway.ps1
-    .\ensure-gateway.ps1 -RestartStale
+    .\ensure-gateway.ps1 -RestartStale:$false
     .\ensure-gateway.ps1 -Port 4001 -IbcPath 'C:\IBC'
 #>
 [CmdletBinding()]
@@ -46,16 +61,38 @@ param(
     [int]    $Port          = 4002,
     [string] $IbcPath       = 'C:\IBC',
     [string] $StartScript   = 'StartGateway.bat',
-    [int]    $StaleMinutes  = 10,
+    [int]    $StaleMinutes  = 15,
     [string] $JavaPathLike  = '*Jts*',
-    [switch] $RestartStale
+    [string] $LogPath       = 'C:\GTC\logs\guard.log',
+    # DEFAULTS ON. It did not, and that is why Gateway sat broken from
+    # 2026-12-20 to 12-27 while this script ran every five minutes and
+    # decided, correctly by its own rules, to do nothing. The reasoning
+    # for off was that Gateway might be holding a 2FA prompt a person
+    # means to answer -- but on an unattended box nobody ever answers it,
+    # so "wait for a human" is the same as "stay down forever".
+    # -RestartStale:$false restores the old behaviour for a box someone
+    # is actually sitting at.
+    [bool]   $RestartStale  = $true
 )
 
 $ErrorActionPreference = 'Stop'
 
 function Write-Step {
     param([string] $Message)
-    Write-Output ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+    $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Write-Output $line
+    # A scheduled task's stdout goes nowhere, so without this the guard's
+    # decisions are invisible -- which is how six days of it declining to
+    # act went unnoticed until someone opened an RDP session and looked.
+    if ($LogPath) {
+        try {
+            $dir = Split-Path -Parent $LogPath
+            if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            Add-Content -Path $LogPath -Value $line -Encoding utf8
+        } catch {
+            # Never let logging break the thing that restarts the broker.
+        }
+    }
 }
 
 function Test-GatewayServing {
@@ -77,11 +114,36 @@ function Get-GatewayProcess {
     foreach ($p in $java) {
         $path = $null
         try { $path = $p.Path } catch { $path = $null }
-        # A process whose path cannot be read is not assumed to be ours.
         if ($null -ne $path -and $path -like $JavaPathLike) { $mine += $p }
     }
     if ($mine.Count -eq 0) { return $null }
     return $mine
+}
+
+function Test-UnidentifiedJava {
+    <#
+        True when a java.exe is running that we could NOT positively
+        identify -- its Path did not match, or could not be read at all
+        (Gateway runs elevated, and Path throws Access Denied across a
+        privilege boundary).
+
+        This exists because the two uncertainties pull opposite ways. For
+        KILLING, "I cannot tell what this is" must mean leave it alone.
+        For STARTING, the same words must mean do not launch another --
+        IBKR allows one session per username, so a duplicate login
+        disconnects the session the hub is using. Treating unknown as
+        "absent" on the start path would make this script cause the
+        outage it exists to prevent.
+    #>
+    $java = Get-Process -Name 'java' -ErrorAction SilentlyContinue
+    if ($null -eq $java) { return $false }
+
+    foreach ($p in $java) {
+        $path = $null
+        try { $path = $p.Path } catch { $path = $null }
+        if ($null -eq $path -or -not ($path -like $JavaPathLike)) { return $true }
+    }
+    return $false
 }
 
 if (Test-GatewayServing -OnPort $Port) {
@@ -102,13 +164,21 @@ if ($null -ne $existing) {
     }
 
     if (-not $RestartStale) {
-        Write-Step ("STUCK: Gateway process {0} has been up {1:N1} min without opening port {2}. Not restarting it (pass -RestartStale to do that); it may be waiting on a 2FA prompt." -f $newest.Id, $age, $Port)
+        Write-Step ("STUCK: Gateway process {0} has been up {1:N1} min without opening port {2}, and -RestartStale is off, so it is being left alone. On an unattended box this means it stays down." -f $newest.Id, $age, $Port)
         exit 1
     }
 
     Write-Step ("Gateway process {0} up {1:N1} min without opening port {2}; stopping it" -f $newest.Id, $age, $Port)
     $existing | Stop-Process -Force
     Start-Sleep -Seconds 5
+}
+
+if (Test-UnidentifiedJava) {
+    # Not ours as far as we can tell, but we cannot prove it is not
+    # Gateway either. Launching now risks a duplicate login, which
+    # disconnects whatever session the hub is on. Say so and wait.
+    Write-Step ("A java.exe is running that does not match '{0}' and may be Gateway. NOT starting another; a duplicate login would disconnect the live session. Check: Get-Process java | Select Id,StartTime,Path" -f $JavaPathLike)
+    exit 1
 }
 
 $script = Join-Path $IbcPath $StartScript
