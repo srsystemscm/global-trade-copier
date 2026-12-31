@@ -54,6 +54,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Windows PowerShell 5.1 negotiates whatever .NET's default is, which on
+# a Windows Server image is still SSL3/TLS 1.0. hc-ping.com requires TLS
+# 1.2, so without this every ping throws before leaving the box and the
+# check goes red for a perfectly healthy machine -- the exact failure
+# mode this script exists to avoid raising. Seen on this VPS 2026-12-31.
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Older .NET without Tls12 in the enum. Nothing to do but continue
+    # and let the ping report its own failure.
+}
+
 function Write-Step {
     param([string] $Message)
     $line = "[{0}] heartbeat: {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
@@ -104,9 +117,19 @@ function Test-HubAnswering {
     }
 }
 
+$script:LastPingError = ''
+
 function Send-Ping {
+    <#
+        Reports WHY it failed, not just that it did. The first version
+        returned a bare $false and logged "the ping could NOT be sent
+        (no outbound network?)" -- which covered a wrong UUID, a TLS
+        mismatch and a genuinely offline box with one guess, and sent
+        the reader looking at the firewall when the cause was neither.
+    #>
     param([string] $Id, [string] $Suffix, [string] $Body)
     $url = "https://hc-ping.com/{0}{1}" -f $Id, $Suffix
+    $script:LastPingError = ''
     try {
         if ($Body) {
             Invoke-WebRequest -Uri $url -Method Post -Body $Body `
@@ -116,6 +139,18 @@ function Send-Ping {
         }
         return $true
     } catch {
+        $status = $null
+        try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
+
+        if ($status -eq 404) {
+            # healthchecks.io answered. The UUID is simply not a check.
+            $script:LastPingError = "healthchecks.io returned 404: the UUID is wrong or the check was deleted. Is $UuidFile still the literal placeholder?"
+        } elseif ($null -ne $status) {
+            $script:LastPingError = ("healthchecks.io returned HTTP {0}" -f $status)
+        } else {
+            # Never reached it: DNS, firewall, proxy or TLS.
+            $script:LastPingError = ("could not reach hc-ping.com: {0}" -f $_.Exception.Message)
+        }
         return $false
     }
 }
@@ -134,9 +169,9 @@ if ($gw -and $hub) {
         Write-Step "healthy; pinged"
         exit 0
     }
-    # Could not reach healthchecks.io. The box is fine; the alert that
-    # follows will be a false alarm, so say so here where it can be seen.
-    Write-Step "healthy, but the ping could NOT be sent (no outbound network to hc-ping.com?). The check will go red for a healthy box."
+    # The box is fine; the alert that follows will be a false alarm, so
+    # say exactly why here, where it can be seen.
+    Write-Step ("healthy, but the ping was NOT sent. {0} The check will go red for a healthy box." -f $script:LastPingError)
     exit 1
 }
 
@@ -152,6 +187,6 @@ if (Send-Ping -Id $id -Suffix '/fail' -Body $reason) {
     Write-Step "reported /fail"
 } else {
     # Silence still works: no ping means the check goes red on its own.
-    Write-Step "could not report /fail; the missing ping will raise it instead"
+    Write-Step ("could not report /fail ({0}); the missing ping will raise it instead" -f $script:LastPingError)
 }
 exit 1
