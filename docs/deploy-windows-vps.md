@@ -241,9 +241,59 @@ nothing. A WireGuard mesh keeps public ingress at zero.
 
 3. This box is the only peer needing a stable endpoint; give it
    `ListenPort = 51820` and the static IP. Masters dial out with
-   `PersistentKeepalive = 25`.
-4. Verify with `ping 10.8.0.1` from a master box **before** touching the EAs.
-5. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
+   `PersistentKeepalive = 25`. **Without `ListenPort`, WireGuard binds a
+   random port** -- which dials out perfectly well and cannot be dialled
+   into, with no error anywhere.
+4. **Open UDP 51820 twice.** In Lightsail's firewall (source `0.0.0.0/0` --
+   it refuses an empty source, and WireGuard's own crypto is the auth), *and*
+   in Windows Firewall on this box:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'WireGuard inbound 51820' -Direction Inbound -Protocol UDP -LocalPort 51820 -Action Allow -Profile Any
+   ```
+
+   WireGuard's WFP filter does **not** cover this. Missing it cost an hour on
+   2026-12-20: both ends reported "active", the master's `sent` climbed, and
+   the hub received nothing at all.
+5. Admit the ZMQ ports from the mesh only:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'GTC ZMQ from mesh' -Direction Inbound -Protocol TCP -LocalPort 5555,5557 -RemoteAddress 10.8.0.0/24 -Action Allow -Profile Any
+   ```
+
+6. **Verify with `wg show` at BOTH ends -- not ping.** Windows Server drops
+   inbound ICMP by default, so a working tunnel times out exactly like a dead
+   one: the ping measures the firewall, not the tunnel.
+
+   ```powershell
+   & 'C:\Program Files\WireGuard\wg.exe' show
+   ```
+
+   Each end's peer must show a `latest handshake` and non-zero transfer in
+   both directions. One end's `sent` climbing while the other shows no
+   endpoint and no transfer means the packets either are not arriving
+   (firewall) or are arriving and being rejected -- a stale peer `PublicKey`,
+   which is silent. Check each `[Peer] PublicKey` against the *other*
+   machine's `interface: public key` from `wg show`, not against a value
+   pasted somewhere earlier.
+
+   Then the check that matters, from a master box:
+
+   ```powershell
+   Test-NetConnection 10.8.0.1 -Port 5555; Test-NetConnection 10.8.0.1 -Port 5557
+   ```
+
+7. **Confirm the tunnels start themselves**, on every peer:
+
+   ```powershell
+   Get-Service -Name 'WireGuardTunnel$*' | Select-Object Name, Status, StartType
+   ```
+
+   `StartType` must be `Automatic`. The UI window can be closed -- the tunnel
+   runs as a service -- but a tunnel that needs a click after a reboot is the
+   same failure class as missing autologon, and presents as a hub that runs
+   perfectly and hears nothing.
+8. **Add your phone as a peer** (`10.8.0.11`, say) if you want mobile RDP.
    Then RDP rides the VPN instead of an allowlisted public port, which is
    what lets Phase 1's firewall stay closed to 3389 from everywhere but
    the mesh. A mobile RDP client is enough to restart the hub or read the
@@ -257,7 +307,9 @@ the WireGuard address only (Phase 6).
 1. Install the **stable** IB Gateway build (not latest).
 2. **Log in once by hand** in paper mode, so the settings directory exists.
 3. Configure -> **API -> Settings**:
-   - `Enable ActiveX and Socket Clients` -- **on**
+   - `Enable ActiveX and Socket Clients` -- **on**. Recent Gateway builds
+     (10.51 seen here) drop this checkbox: the API is always on in Gateway.
+     Its absence is not a fault; don't hunt for it.
    - `Socket port` -- **4002** (paper; 4001 is live)
    - `Trusted IPs` -- **`127.0.0.1`** only
    - `Read-Only API` -- **off** (the copier places orders)
@@ -280,6 +332,27 @@ the WireGuard address only (Phase 6).
    ```
 
    It must show `127.0.0.1:4002`, never `0.0.0.0:4002`.
+
+   **Gateway may refuse to honour this.** On 2026-12-20, build 10.51 kept
+   binding `0.0.0.0:4002` through ticking *Allow connections from localhost
+   only*, OK, a clean **Close** from Gateway's own menu (it has no File ->
+   Exit), and a relaunch. Don't keep chasing it -- get the same outcome from
+   the OS, where it is verifiable and a Gateway profile reset cannot undo it:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName 'Block inbound IBKR API except localhost' -Direction Inbound -LocalPort 4002 -Protocol TCP -Action Block -RemoteAddress Any -Profile Any
+   New-NetFirewallRule -DisplayName 'Allow inbound IBKR API from localhost' -Direction Inbound -LocalPort 4002 -Protocol TCP -Action Allow -RemoteAddress 127.0.0.1 -Profile Any
+   ```
+
+   Windows evaluates Allow before Block on the same port, so the hub's
+   loopback connection works and everything else is refused.
+
+   Note also that 4002 opens only **after** the login completes, 30-60s
+   after launch. Checking too early shows nothing and looks like failure --
+   confirm Gateway says *connected* first. `Get-Process java* | Select-Object
+   Id, StartTime` tells you whether a relaunch actually replaced the process:
+   the same PID means IBC found one already running and exited, so nothing
+   you changed has been applied.
 
 ## Phase 5 -- IBC
 
@@ -404,6 +477,78 @@ second place to look when something breaks.
    nothing rolls and the position reaches expiry. The hub logs this once
    per process when it is missing.
 
+## Phase 6b -- the guards (nothing else restarts these)
+
+Both scheduled tasks created so far are triggered **at boot**. That covers
+a reboot and nothing else: if Gateway or the hub stops while the box stays
+up, it stays stopped.
+
+That is not hypothetical. Between 2026-12-20 and 12-28 this box lost the
+copier twice. Gateway stopped serving on the 20th and never came back; the
+hub retried 7,724 times into the void and then stopped itself on the 26th;
+Gateway recovered at the next reboot on the 27th and the hub did not,
+because nothing restarts it. Nobody knew until somebody opened an RDP
+session on the 28th and happened to look.
+
+Two guards, both idempotent, both every five minutes:
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\ensure-gateway.ps1"'
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+$t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+Register-ScheduledTask -TaskName 'IB Gateway guard' -Action $a -Trigger $t -RunLevel Highest -Force
+```
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\ensure-hub.ps1"'
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+$t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+Register-ScheduledTask -TaskName 'GTC Hub guard' -Action $a -Trigger $t -RunLevel Highest -Force
+```
+
+Confirm the repetition took -- a one-shot trigger looks identical in the UI
+and would be the boot-only trap again in a new costume:
+
+```powershell
+foreach ($n in 'IB Gateway guard','GTC Hub guard') {
+  (Get-ScheduledTask -TaskName $n).Triggers | Select-Object @{n='Task';e={$n}}, @{n='Interval';e={$_.Repetition.Interval}}
+}
+```
+
+`Interval` must read `PT5M` for both.
+
+**Then verify by the LOG, not the task.** Both write every decision to
+`C:\GTC\logs\guard.log`:
+
+```powershell
+Get-Content C:\GTC\logs\guard.log -Tail 10
+```
+
+Within five minutes it carries both lines:
+
+    hub: answering on port 8010; nothing to do
+    Gateway is serving on port 4002; nothing to do
+
+That file is the whole point. The first version of the Gateway guard
+logged nothing and defaulted to leaving a stuck Gateway alone, so it ran
+every five minutes for six days deciding, correctly by its own rules, to
+do nothing -- and a guard that declines to act is indistinguishable from
+one that is not running. On 2026-12-31 the fixed version met the same
+Gateway and reported it:
+
+    Gateway process 12444 up 1,982.9 min without opening port 4002; stopping it
+    Gateway is serving on port 4002
+
+1,983 minutes is 33 hours.
+
+**The absence of `guard.log` means the guards are not deployed**, whatever
+the task list says. Both times this failed, the box was running an older
+copy of the script and looked identical from outside. A fix on a branch
+protects nothing; check the log, not the commit.
+
+These guards restart things. Phase 7 tells you when they could not -- the
+two are complementary, not alternatives.
+
 ## Phase 7 -- heartbeat
 
 Nothing running on this box can report its own death. Use the pattern
@@ -414,13 +559,49 @@ check, and the *absence* of pings is what alerts.
 single box keep the check green for all of them.
 
 Ping only when the box is genuinely healthy -- at minimum, Gateway's port is
-listening and the hub answers `/status`:
+listening and the hub answers `/status`. `scripts\heartbeat.ps1` does that.
 
-```powershell
-$gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10).StatusCode -eq 200 } catch { $false }
-if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 }
-```
+1. Create a check at healthchecks.io. Period **15 minutes**, grace **10**,
+   so one missed run is tolerated and two are not.
+
+2. Put its UUID in a file **outside the repo**, beside the database and
+   the logs:
+
+   ```powershell
+   Set-Content -Path C:\GTC\heartbeat-uuid.txt -Value '<uuid>' -Encoding ascii
+   ```
+
+   Not in git: anyone holding it can send pings and hold the check green
+   for a box that is dead. The script also accepts `-Uuid` or
+   `TC_HC_UUID`, but the FILE is what the scheduled task should use -- a
+   task does not reliably inherit a user environment variable, and that
+   is a quiet way to never ping.
+
+3. Register it every ten minutes:
+
+   ```powershell
+   $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\heartbeat.ps1"'
+   $t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+   $t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 10)).Repetition
+   Register-ScheduledTask -TaskName 'GTC heartbeat' -Action $a -Trigger $t -RunLevel Highest -Force
+   ```
+
+4. Prove it, by the log and by the check going green:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\GTC\repo\scripts\heartbeat.ps1
+   Get-Content C:\GTC\logs\guard.log -Tail 3
+   ```
+
+   `healthy; pinged` and a green check. `NO CHECK CONFIGURED` means step 2
+   did not take, and nothing is being reported.
+
+**It reports two different failures differently, on purpose.** A box that
+is gone sends nothing, and the missing ping is the alarm -- which is why a
+ping must never be sent on a path that has not actually verified health. A
+box that is alive with a broken copier posts `/fail` with the reason, so
+the alert arrives immediately instead of after the grace period, and says
+which of the two died.
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
 images ship, and PS7-only syntax has silently broken restart tracking in this
@@ -430,6 +611,18 @@ fleet before.
 `TC_HTTP_PORT=8010`, so the check would have failed on a correctly
 running hub -- and a heartbeat that cannot go green is worse than none,
 because the alert it raises is about itself.
+
+**`-UseBasicParsing` was missing until 2026-12-18**, found on the first
+real VPS. Without it, `Invoke-WebRequest` on Windows Server tries to use
+the Internet Explorer engine and asks:
+
+    Security Warning: Script Execution Risk
+    Do you want to continue? [Y] Yes [A] Yes to All [N] No ...
+
+A scheduled task is non-interactive, so nothing answers it -- the check
+never returns true, the ping never fires, and healthchecks.io reports a
+dead box that is running perfectly. The same failure as the wrong port,
+by a different route, in the same four lines.
 
 ## Phase 8 -- verification
 

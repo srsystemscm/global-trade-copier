@@ -95,7 +95,7 @@ there.
 
 ## What a new machine needs that git does not carry
 
-A clone is not a deployment. There is no installer or bundle; four
+A clone is not a deployment. There is no installer or bundle; five
 things are deliberately outside git and one of them is the whole
 configuration.
 
@@ -110,7 +110,16 @@ configuration.
    ships with `enabled: false`. Supply the key through the environment as
    `ODH_COPIER_KEY` rather than editing the file, or the local edit
    becomes a thing that must never be committed (it already is one here).
-5. **THE SLAVES.** This is the one that surprises. Slave rows live in
+   Without it nothing reaches ops_hub and the copier never appears there.
+5. **`TC_FLEX_TOKEN` and `TC_FLEX_QUERY_ID`** -- the daily reconciliation
+   against IBKR's own end-of-day statement. These are in this machine's
+   `.env` and were missed on the first VPS, so it ran for an hour with no
+   independent record to check the registry against. The only sign is one
+   INFO line at startup:
+
+       Flex is not configured, so there is no independent record to
+       reconcile against
+6. **THE SLAVES.** This is the one that surprises. Slave rows live in
    `tradecopier.db` -- their routes, `magic_filter`, `risk_scale_by_magic`,
    `netting`, `contract_roll`, sizing -- and that database is at
    `C:/GTC/data`, outside the repo. `hub/config/slaves.json` is tracked

@@ -171,6 +171,11 @@ class SlaveWatchdog:
         delay = self.recovery_base_delay
         attempt = 0
         escalated = False
+        # The reason is remembered so an outage does not write the same
+        # line every minute for hours. A retry in progress is mechanism,
+        # not news; a CHANGE of reason is news. See L-42 and the same
+        # treatment in StartupRetry and retry_async.
+        said: Optional[str] = None
 
         while True:
             attempt += 1
@@ -187,9 +192,18 @@ class SlaveWatchdog:
             try:
                 await self.recover()
             except Exception as exc:
-                logger.warning(
-                    "slave=%s session recovery attempt %d failed: %s", self.slave_id, attempt, exc
-                )
+                reason = str(exc) or type(exc).__name__
+                if said != reason:
+                    said = reason
+                    logger.warning(
+                        "slave=%s session recovery failed, retrying every %.0fs at most: %s",
+                        self.slave_id, self.recovery_max_delay, reason,
+                    )
+                else:
+                    logger.debug(
+                        "slave=%s session recovery attempt %d failed: %s",
+                        self.slave_id, attempt, reason,
+                    )
                 delay = min(delay * 2, self.recovery_max_delay)
                 if attempt >= self.recovery_max_attempts and not escalated:
                     escalated = True
