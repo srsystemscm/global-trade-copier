@@ -477,6 +477,78 @@ second place to look when something breaks.
    nothing rolls and the position reaches expiry. The hub logs this once
    per process when it is missing.
 
+## Phase 6b -- the guards (nothing else restarts these)
+
+Both scheduled tasks created so far are triggered **at boot**. That covers
+a reboot and nothing else: if Gateway or the hub stops while the box stays
+up, it stays stopped.
+
+That is not hypothetical. Between 2026-12-20 and 12-28 this box lost the
+copier twice. Gateway stopped serving on the 20th and never came back; the
+hub retried 7,724 times into the void and then stopped itself on the 26th;
+Gateway recovered at the next reboot on the 27th and the hub did not,
+because nothing restarts it. Nobody knew until somebody opened an RDP
+session on the 28th and happened to look.
+
+Two guards, both idempotent, both every five minutes:
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\ensure-gateway.ps1"'
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+$t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+Register-ScheduledTask -TaskName 'IB Gateway guard' -Action $a -Trigger $t -RunLevel Highest -Force
+```
+
+```powershell
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\ensure-hub.ps1"'
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+$t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+Register-ScheduledTask -TaskName 'GTC Hub guard' -Action $a -Trigger $t -RunLevel Highest -Force
+```
+
+Confirm the repetition took -- a one-shot trigger looks identical in the UI
+and would be the boot-only trap again in a new costume:
+
+```powershell
+foreach ($n in 'IB Gateway guard','GTC Hub guard') {
+  (Get-ScheduledTask -TaskName $n).Triggers | Select-Object @{n='Task';e={$n}}, @{n='Interval';e={$_.Repetition.Interval}}
+}
+```
+
+`Interval` must read `PT5M` for both.
+
+**Then verify by the LOG, not the task.** Both write every decision to
+`C:\GTC\logs\guard.log`:
+
+```powershell
+Get-Content C:\GTC\logs\guard.log -Tail 10
+```
+
+Within five minutes it carries both lines:
+
+    hub: answering on port 8010; nothing to do
+    Gateway is serving on port 4002; nothing to do
+
+That file is the whole point. The first version of the Gateway guard
+logged nothing and defaulted to leaving a stuck Gateway alone, so it ran
+every five minutes for six days deciding, correctly by its own rules, to
+do nothing -- and a guard that declines to act is indistinguishable from
+one that is not running. On 2026-12-31 the fixed version met the same
+Gateway and reported it:
+
+    Gateway process 12444 up 1,982.9 min without opening port 4002; stopping it
+    Gateway is serving on port 4002
+
+1,983 minutes is 33 hours.
+
+**The absence of `guard.log` means the guards are not deployed**, whatever
+the task list says. Both times this failed, the box was running an older
+copy of the script and looked identical from outside. A fix on a branch
+protects nothing; check the log, not the commit.
+
+These guards restart things. Phase 7 tells you when they could not -- the
+two are complementary, not alternatives.
+
 ## Phase 7 -- heartbeat
 
 Nothing running on this box can report its own death. Use the pattern
