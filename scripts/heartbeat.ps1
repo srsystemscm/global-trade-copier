@@ -142,9 +142,13 @@ function Send-Ping {
         $status = $null
         try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = $null }
 
-        if ($status -eq 404) {
-            # healthchecks.io answered. The UUID is simply not a check.
-            $script:LastPingError = "healthchecks.io returned 404: the UUID is wrong or the check was deleted. Is $UuidFile still the literal placeholder?"
+        if ($status -eq 404 -or $status -eq 400) {
+            # healthchecks.io answered, so the network is fine. 404 means
+            # a well-formed UUID that is not a check; 400 means it is not
+            # even a UUID -- which is what a box still holding the
+            # literal <uuid> placeholder returns, and is the first thing
+            # every new box gets wrong.
+            $script:LastPingError = ("healthchecks.io returned {0}, so the network is fine and the UUID is not: check whether {1} still holds the literal placeholder (a real one is 36 characters)." -f $status, $UuidFile)
         } elseif ($null -ne $status) {
             $script:LastPingError = ("healthchecks.io returned HTTP {0}" -f $status)
         } else {
