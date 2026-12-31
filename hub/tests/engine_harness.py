@@ -117,6 +117,17 @@ async def drain(engine: Any, broker: Any = None, *, timeout: float = 5.0,
     while True:
         await asyncio.sleep(poll)
         now_t = time.monotonic()
+
+        # Checked FIRST, before the progress branch below can `continue`
+        # past it. An engine making progress on every single poll would
+        # otherwise take that branch every time and never reach a
+        # deadline check at the bottom of the loop -- the backstop would
+        # be dead code and the drain would hang rather than fail, which
+        # is how it was written at first and what
+        # test_endless_progress_is_capped caught.
+        if now_t - started >= hard_timeout:
+            return False
+
         now = _progress(engine, broker)
 
         if now != last:
@@ -133,8 +144,6 @@ async def drain(engine: Any, broker: Any = None, *, timeout: float = 5.0,
             return True
 
         if now_t - last_change >= timeout:
-            return False
-        if now_t - started >= hard_timeout:
             return False
 
 

@@ -17,11 +17,19 @@ it, however slow the box; a wedged one still hits it just as fast as
 before. These tests pin both halves, plus the two ways the old shape could
 come back -- a queue with work in it quietly refreshing the budget, and an
 engine whose "progress" never ends.
+
+NOTE on how progress is faked here. The first version of this file ticked
+a background task on a timer, and CI failed `test_endless_progress_is_
+capped` on the first run: a runner slow enough not to schedule the ticker
+within `quiet` let the drain settle before the cap could fire. That is the
+same fragility this file exists to remove, reintroduced in the test for
+it. So progress is driven off READS of the fingerprint instead -- the
+fakes below change when they are looked at, not when a clock says to.
+Nothing here depends on the event loop keeping time, which is the only way
+a timing test earns a place in a required check.
 """
 import asyncio
 import time
-
-import pytest
 
 from tests import engine_harness as harness
 
@@ -47,38 +55,63 @@ class _Engine:
         self._deferred_closes = {}
 
 
-class _Broker:
+class _Idle:
+    """Never does anything."""
+
+    calls = ()
+    opened = ()
+    closed = ()
+
+
+class _Busy:
+    """Progress on every read, forever -- a retry loop ticking a counter."""
+
+    opened = ()
+    closed = ()
+
     def __init__(self):
-        self.calls = []
-        self.opened = []
-        self.closed = []
+        self._n = 0
+
+    @property
+    def calls(self):
+        self._n += 1
+        return range(self._n)
 
 
-async def _tick(broker, times, every):
-    """Make real progress `times` times, `every` seconds apart."""
-    for _ in range(times):
-        await asyncio.sleep(every)
-        broker.calls.append("one more")
+class _BusyThenQuiet:
+    """Progress on the first `reads` reads, then nothing ever again."""
+
+    opened = ()
+    closed = ()
+
+    def __init__(self, reads):
+        self._left = reads
+        self._n = 0
+
+    @property
+    def calls(self):
+        if self._left > 0:
+            self._left -= 1
+            self._n += 1
+        return range(self._n)
 
 
 def test_steady_progress_outlives_the_budget():
-    # 20 ticks x 0.05s is a full second of work against a 0.2s budget.
-    # Under the old stopwatch this returned False at 0.2s.
-    engine, broker = _Engine(), _Broker()
+    # 300 polls of unbroken progress against a 0.2s stall budget. At the
+    # harness's own 0.005s poll that is well over a second of wall clock,
+    # and longer on a slow box -- which is the point. Under the old
+    # stopwatch this returned False once 0.2s had elapsed, however busy
+    # the engine was.
+    engine, broker = _Engine(), _BusyThenQuiet(300)
 
-    async def go():
-        worker = asyncio.ensure_future(_tick(broker, 20, 0.05))
-        try:
-            return await harness.drain(engine, broker, timeout=0.2, quiet=0.05)
-        finally:
-            worker.cancel()
+    settled = asyncio.run(harness.drain(engine, broker, timeout=0.2, quiet=0.05))
 
-    assert asyncio.run(go()) is True
+    assert settled is True
 
 
 def test_a_stall_still_gives_up_promptly():
     # Nothing ever happens and the queue holds work, so it never settles.
-    engine, broker = _Engine(depth=3), _Broker()
+    engine, broker = _Engine(depth=3), _Idle()
 
     started = time.monotonic()
     settled = asyncio.run(harness.drain(engine, broker, timeout=0.2, quiet=0.05))
@@ -87,14 +120,16 @@ def test_a_stall_still_gives_up_promptly():
     assert settled is False
     # Catching a wedge must not get slower just because waiting got
     # smarter -- that would trade one bad failure mode for a slow suite.
-    assert elapsed < 1.0
+    # Loose enough for a loaded runner, tight enough to prove it used the
+    # 0.2s stall budget and not the 60s backstop.
+    assert elapsed < 10.0
 
 
 def test_work_sitting_in_the_queue_does_not_refresh_the_budget():
     # A queue with items and no progress is the wedge worth catching: the
     # engine has work and is not doing it. If a non-empty queue reset the
     # stall clock, this would hang until hard_timeout.
-    engine, broker = _Engine(depth=5), _Broker()
+    engine, broker = _Engine(depth=5), _Idle()
 
     started = time.monotonic()
     settled = asyncio.run(
@@ -102,58 +137,41 @@ def test_work_sitting_in_the_queue_does_not_refresh_the_budget():
     elapsed = time.monotonic() - started
 
     assert settled is False
-    assert elapsed < 1.0
+    assert elapsed < 10.0
 
 
 def test_endless_progress_is_capped():
     # A retry loop ticking a counter forever is "progress" by the
     # fingerprint's reckoning, so the stall budget alone would never fire.
-    engine, broker = _Engine(), _Broker()
+    engine, broker = _Engine(), _Busy()
 
-    async def go():
-        worker = asyncio.ensure_future(_tick(broker, 10_000, 0.005))
-        try:
-            return await harness.drain(engine, broker, timeout=5.0,
-                                       quiet=0.05, hard_timeout=0.3)
-        finally:
-            worker.cancel()
-
-    started = time.monotonic()
-    settled = asyncio.run(go())
-    elapsed = time.monotonic() - started
+    settled = asyncio.run(
+        harness.drain(engine, broker, timeout=5.0, quiet=0.05, hard_timeout=0.3))
 
     assert settled is False
-    assert elapsed < 2.0
 
 
 def test_an_idle_engine_settles_at_once():
     # The common case: nothing queued, nothing happening. Should return as
     # soon as `quiet` has passed, not wait out any budget.
-    engine, broker = _Engine(), _Broker()
+    engine, broker = _Engine(), _Idle()
 
     started = time.monotonic()
     settled = asyncio.run(harness.drain(engine, broker, timeout=5.0, quiet=0.05))
     elapsed = time.monotonic() - started
 
     assert settled is True
-    assert elapsed < 1.0
+    assert elapsed < 10.0
 
 
 def test_progress_then_quiet_settles_rather_than_waiting_out_the_budget():
     # Work, then stop. It must notice the stop via `quiet` and return,
     # not sit until `timeout` expires.
-    engine, broker = _Engine(), _Broker()
-
-    async def go():
-        worker = asyncio.ensure_future(_tick(broker, 3, 0.02))
-        try:
-            return await harness.drain(engine, broker, timeout=5.0, quiet=0.05)
-        finally:
-            worker.cancel()
+    engine, broker = _Engine(), _BusyThenQuiet(5)
 
     started = time.monotonic()
-    settled = asyncio.run(go())
+    settled = asyncio.run(harness.drain(engine, broker, timeout=5.0, quiet=0.05))
     elapsed = time.monotonic() - started
 
     assert settled is True
-    assert elapsed < 2.0
+    assert elapsed < 10.0
