@@ -71,32 +71,71 @@ async def await_preflight(engine: Any, timeout: float = 5.0) -> bool:
 
 
 async def drain(engine: Any, broker: Any = None, *, timeout: float = 5.0,
-                quiet: float = 0.05, poll: float = 0.005) -> bool:
+                quiet: float = 0.05, poll: float = 0.005,
+                hard_timeout: float = 60.0) -> bool:
     """Wait until the engine has nothing left to do.
 
     "Nothing left" means its queue is empty AND the fingerprint above has
     stopped changing for `quiet` seconds. The quiet period matters: a
     signal that fans out to three instruments goes through several awaits,
     and the queue is empty for all of them.
+
+    `timeout` is a STALL budget, not a stopwatch. It is how long the
+    fingerprint may go unchanged before we give up -- not how long the
+    whole drain may take. An engine that is steadily working never
+    spends it.
+
+    That distinction is the whole point, and it was wrong here until
+    2026-12-31. The deadline used to start at the first call and count
+    down through the engine's actual work, so a slow machine could fail
+    a test that behaved perfectly, with the message "the engine was
+    still busy when the test gave up" -- which says in as many words
+    that it gave up on an engine that was making progress. It took the
+    required CI check down on a shared runner, passed on a rerun of the
+    identical commit, and a flaky required check is corrosive in its own
+    way: it teaches you to re-run rather than read, which is how a real
+    failure eventually gets waved through.
+
+    A non-empty queue does NOT refresh the stall budget. Work sitting
+    unprocessed is exactly the wedge worth catching, and the queue's
+    depth is in the fingerprint, so a queue that is actually draining
+    registers as progress on its own.
+
+    `hard_timeout` is the backstop for a pathological engine that makes
+    "progress" forever -- a retry loop ticking a counter would otherwise
+    hold this open indefinitely.
+
+    Only this function needed the change. `until()` and
+    `await_preflight()` wait for a single event, so their budget is not
+    consumed by work and does not scale with how slow the machine is.
     """
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
     last = _progress(engine, broker)
+    last_change = started
     still_since: Optional[float] = None
 
-    while time.monotonic() < deadline:
+    while True:
         await asyncio.sleep(poll)
+        now_t = time.monotonic()
         now = _progress(engine, broker)
+
         if now != last:
-            last, still_since = now, None
-            continue
-        if not engine.queue.empty():
+            last = now
+            last_change = now_t
             still_since = None
             continue
-        if still_since is None:
-            still_since = time.monotonic()
-        elif time.monotonic() - still_since >= quiet:
+
+        if not engine.queue.empty():
+            still_since = None
+        elif still_since is None:
+            still_since = now_t
+        elif now_t - still_since >= quiet:
             return True
-    return False
+
+        if now_t - last_change >= timeout:
+            return False
+        if now_t - started >= hard_timeout:
+            return False
 
 
 async def feed(engine: Any, signals, broker: Any = None, *,
