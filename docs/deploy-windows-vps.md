@@ -559,13 +559,49 @@ check, and the *absence* of pings is what alerts.
 single box keep the check green for all of them.
 
 Ping only when the box is genuinely healthy -- at minimum, Gateway's port is
-listening and the hub answers `/status`:
+listening and the hub answers `/status`. `scripts\heartbeat.ps1` does that.
 
-```powershell
-$gw  = (Test-NetConnection 127.0.0.1 -Port 4002).TcpTestSucceeded
-$hub = try { (Invoke-WebRequest http://127.0.0.1:8010/status -TimeoutSec 10 -UseBasicParsing).StatusCode -eq 200 } catch { $false }
-if ($gw -and $hub) { Invoke-WebRequest "https://hc-ping.com/<uuid>" -TimeoutSec 10 -UseBasicParsing }
-```
+1. Create a check at healthchecks.io. Period **15 minutes**, grace **10**,
+   so one missed run is tolerated and two are not.
+
+2. Put its UUID in a file **outside the repo**, beside the database and
+   the logs:
+
+   ```powershell
+   Set-Content -Path C:\GTC\heartbeat-uuid.txt -Value '<uuid>' -Encoding ascii
+   ```
+
+   Not in git: anyone holding it can send pings and hold the check green
+   for a box that is dead. The script also accepts `-Uuid` or
+   `TC_HC_UUID`, but the FILE is what the scheduled task should use -- a
+   task does not reliably inherit a user environment variable, and that
+   is a quiet way to never ping.
+
+3. Register it every ten minutes:
+
+   ```powershell
+   $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-ExecutionPolicy Bypass -NonInteractive -File "C:\GTC\repo\scripts\heartbeat.ps1"'
+   $t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date
+   $t.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 10)).Repetition
+   Register-ScheduledTask -TaskName 'GTC heartbeat' -Action $a -Trigger $t -RunLevel Highest -Force
+   ```
+
+4. Prove it, by the log and by the check going green:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File C:\GTC\repo\scripts\heartbeat.ps1
+   Get-Content C:\GTC\logs\guard.log -Tail 3
+   ```
+
+   `healthy; pinged` and a green check. `NO CHECK CONFIGURED` means step 2
+   did not take, and nothing is being reported.
+
+**It reports two different failures differently, on purpose.** A box that
+is gone sends nothing, and the missing ping is the alarm -- which is why a
+ping must never be sent on a path that has not actually verified health. A
+box that is alive with a broken copier posts `/fail` with the reason, so
+the alert arrives immediately instead of after the grace period, and says
+which of the two died.
 
 Target **Windows PowerShell 5.1** -- that is what the Lightsail Windows
 images ship, and PS7-only syntax has silently broken restart tracking in this
