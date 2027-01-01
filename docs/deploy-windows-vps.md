@@ -321,10 +321,30 @@ the WireGuard address only (Phase 6).
 4. Configure -> **Lock and Exit**:
    - **Auto restart** (not auto-logoff). Auto-logoff requires you to log in
      again by hand every day.
-   - **Restart time: 17:15 ET.** This sits inside CME's daily maintenance
-     halt (gold trades 18:00-17:00 ET with a 60-minute break from 17:00), so
-     the restart lands when you have no live session to lose. Confirm against
-     the hours of whatever you actually trade.
+   - **Restart time: `03:00`** -- and read the next two paragraphs before
+     typing it, because this field has been wrong here twice over.
+
+   This setting, and IBC's `AutoRestartTime` below, are both interpreted in
+   the MACHINE'S LOCAL TIME. **This VPS runs on UTC.** It was originally set
+   to `17:15` meaning 17:15 ET, on the reasoning that CME's daily
+   maintenance halt (gold trades 18:00-17:00 ET with a 60-minute break from
+   17:00) is when there is no live session to lose. That intent was never
+   achieved: `17:15` on a UTC box is **12:15 ET**, so the restart landed in
+   the middle of the trading afternoon every day for the life of the box.
+   On 2026-12-31 it landed there and did not come back for nine hours.
+   Check `(Get-TimeZone).Id` before believing any time written here.
+
+   The halt is also the wrong window, which is less obvious. Most MT4
+   brokers roll the D1 bar at 00:00 server time, which falls inside
+   17:00-18:00 ET -- so a restart that fails there costs the day's daily
+   signals at the exact moment they fire (magic leading digit 1 is daily).
+   What a restart wants is a time when a failure is survivable and somebody
+   is awake, not a time when nothing is trading. `03:00` UTC is 22:00 EST
+   and 23:00 EDT; it drifts an hour with DST because the box does not
+   observe it, and both land in the evening, which is the whole point.
+   Setting the VPS to Eastern would make it track, at the cost of rewriting
+   every timestamp in `guard.log` and `hub.log` -- not worth it while those
+   are the logs everyone reads.
 5. Confirm the port is listening locally and **nowhere else**:
 
    ```
@@ -366,7 +386,8 @@ IBC supplies the credentials Gateway asks for and handles its dialogs.
    IbPassword=<your password>
    TradingMode=paper
 
-   AutoRestartTime=17:15
+   ; machine-local, and this box is UTC: 03:00 here is 22:00 EST
+   AutoRestartTime=03:00
 
    ; re-initiate login if the 2FA prompt times out instead of sitting dead
    ReloginAfterSecondFactorAuthenticationTimeout=yes
@@ -667,7 +688,7 @@ Do these in order, and do not skip 4.
    Gateway returns, hub returns, and the position is still tracked (the
    `engine_positions` store plus `restore_position()` should rebuild it).
    This is the test that actually proves the deployment.
-5. Let it sit through one 17:15 ET auto-restart. The hub log should show
+5. Let it sit through one 03:00 UTC auto-restart. The hub log should show
    `slave_disconnected`, one or more failed recovery attempts while Gateway
    is still coming up, then `slave_session_recovered`. Confirm it still
    places orders afterward.
@@ -758,8 +779,16 @@ master's exit. Treat that alert as "check both accounts by hand."
 - Against real Gateway on 4002: one adapter instance, `disconnect()` then
   `connect()` immediately with the **same clientId**, no "client id already
   in use", and `get_account_summary()` worked straight after.
-- **Not yet proven live:** a real 17:15 ET Gateway auto-restart end to end.
-  That is Phase 8 step 5.
+- **Proven live, 2027-01-01:** a Gateway auto-restart end to end -- new
+  java PID at 17:16 VPS-local, port 4002 back before the guard's 17:30
+  check, and nothing whatsoever in the IBC log. The DAILY restart
+  re-authenticates from a stored token: IBC is not involved and no login
+  dialog is drawn, which is why it survives a box with no rendering
+  desktop and why most days look fine.
+- **Still not proven:** the WEEKLY re-login, when IBKR expires that token
+  and Gateway must draw a real login dialog. That is the restart that
+  needs a desktop, the one that failed on 2026-12-20 and 2026-12-31, and
+  it comes round only about once in seven days.
 
 ### Related fix
 
