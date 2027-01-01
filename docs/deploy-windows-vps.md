@@ -194,6 +194,11 @@ session widens the blast radius of every `push.ps1`.
 1. Lightsail -> **Windows Server 2022**, plan from above.
 2. Attach a **static IP**. Gateway does not care, but your WireGuard peers
    and RDP allowlist do.
+
+   **This install: `3.22.72.90`.** Written down because it was not, and a
+   WireGuard peer cannot be configured without it -- ops_hub's address was
+   recorded from the start and the copier's, which is the one you RDP to
+   and dial the tunnel at, was not.
 3. **Firewall (Lightsail networking tab): RDP (3389) from your IP only, plus
    UDP 51820 for WireGuard. Nothing else.** In particular never open 4002,
    5555, 5557, 5560 or 8000 to the internet.
@@ -218,8 +223,32 @@ registry. It is recoverable by anything running as admin on that box. This is
 acceptable *only* because RDP is allowlisted to your IP in Phase 1. If you
 widen that allowlist, revisit this.
 
-**RDP habit that matters:** disconnecting (the X, or `Disconnect`) leaves the
-session running. **Choosing "Sign out" kills Gateway.** Build the habit now.
+**RDP habit that matters, and this advice has changed.** "Sign out" still
+kills Gateway, so never do that. But **disconnecting is not safe either**,
+which is what this document used to recommend. A Disconnected session keeps
+every process running and loses its rendering desktop, and IBC supplies
+credentials by typing into Gateway's login window -- so the next restart that
+needs a real login cannot draw the dialog, IBC exits 1112 after 60 seconds,
+and StartGateway.bat retries forever. That cost nine hours and twenty-three
+minutes on 2026-12-31 and six days on 12-20. See codex L-47.
+
+Hand the session to the physical console instead, which stays Active with a
+desktop that renders:
+
+```powershell
+tscon (Get-Process -Id $PID).SessionId /dest:console
+```
+
+It disconnects you immediately -- that is the mechanism, not a failure -- and
+closing the window afterwards changes nothing. **It must be run again on
+every exit**, because reconnecting pulls the session back onto the RDP
+listener. Do not lock the screen.
+
+Treat this as damage reduction, not a fix: it fails the one evening it is
+forgotten, and an RDP session that drops on its own defeats it. What bounds
+the damage is the Gateway guard (Phase 6b), which since PR #25 measures how
+long the port has been closed rather than how old the process is, and so can
+see a retry loop at all.
 
 ## Phase 3 -- WireGuard
 
@@ -255,11 +284,18 @@ nothing. A WireGuard mesh keeps public ingress at zero.
    WireGuard's WFP filter does **not** cover this. Missing it cost an hour on
    2026-12-20: both ends reported "active", the master's `sent` climbed, and
    the hub received nothing at all.
-5. Admit the ZMQ ports from the mesh only:
+5. Admit the ZMQ ports **and the dashboard** from the mesh only:
 
    ```powershell
    New-NetFirewallRule -DisplayName 'GTC ZMQ from mesh' -Direction Inbound -Protocol TCP -LocalPort 5555,5557 -RemoteAddress 10.8.0.0/24 -Action Allow -Profile Any
+   New-NetFirewallRule -DisplayName 'GTC hub UI (mesh only)' -Direction Inbound -Protocol TCP -LocalPort 8010 -RemoteAddress 10.8.0.0/24 -Action Allow -Profile Any
    ```
+
+   The UI rule was missing here for the life of the box. `run.py` binds
+   `0.0.0.0`, so the hub was already listening on the mesh interface and
+   only the firewall stood in the way -- which presents as a dashboard that
+   works perfectly over RDP and is unreachable from anywhere else, with
+   nothing logged at either end.
 
 6. **Verify with `wg show` at BOTH ends -- not ping.** Windows Server drops
    inbound ICMP by default, so a working tunnel times out exactly like a dead
@@ -298,6 +334,59 @@ nothing. A WireGuard mesh keeps public ingress at zero.
    what lets Phase 1's firewall stay closed to 3389 from everywhere but
    the mesh. A mobile RDP client is enough to restart the hub or read the
    log; nothing on the box needs a public hostname.
+
+9. **Reach the dashboard from your PC.** This is the step that makes the
+   mesh worth having and it was skipped here until 2027-01-01: the firewall
+   rule existed, and the PC peer did not, so the UI was RDP-only for the
+   life of the box.
+
+   On the PC, `winget install WireGuard.WireGuard`, then generate a key and
+   write a tunnel config:
+
+   ```
+   [Interface]
+   PrivateKey = <from `wg genkey`, keep it on this machine>
+   Address = 10.8.0.10/32
+
+   [Peer]
+   PublicKey = <the hub's `interface: public key` from `wg show`>
+   AllowedIPs = 10.8.0.0/24
+   Endpoint = 3.22.72.90:51820
+   PersistentKeepalive = 25
+   ```
+
+   `AllowedIPs = 10.8.0.0/24`, not `0.0.0.0/0` -- only mesh traffic should
+   go down the tunnel, or the PC's whole internet routes through a Lightsail
+   box.
+
+   Install it as a service, from an **elevated** prompt, so it starts itself:
+
+   ```powershell
+   & 'C:\Program Files\WireGuard\wireguard.exe' /installtunnelservice '<path>\gtc-mesh.conf'
+   ```
+
+   Then add the PC on the hub: WireGuard app -> the tunnel -> Edit -> append
+   a `[Peer]` with the PC's public key and `AllowedIPs = 10.8.0.10/32`. No
+   `Endpoint` on that side; the PC dials out. It has to go in the config
+   file rather than via `wg set`, because Windows WireGuard stores tunnels
+   DPAPI-encrypted and a live `wg set` change is lost at the next reboot --
+   the same failure class as a tunnel that needs a click.
+
+   Saving that edit restarts the tunnel and briefly drops the masters. ZMQ
+   reconnects on its own; expect a gap in `last_heartbeat_by_account` and do
+   not read it as a fault.
+
+   Verify from the PC, **not from the hub** -- `Test-NetConnection 10.8.0.1`
+   run on the hub itself is a loopback check and proves nothing:
+
+   ```powershell
+   Test-NetConnection 10.8.0.1 -Port 8010 -InformationLevel Quiet
+   ```
+
+   Then `http://10.8.0.1:8010` is the dashboard, and `/status`, `/logs` and
+   `/trades` are readable without RDP at all -- which matters more than
+   convenience now that every RDP session is a chance to forget the
+   `tscon`.
 
 Then the master EAs point at `10.8.0.1:5555` / `:5557`, and the hub binds to
 the WireGuard address only (Phase 6).
