@@ -345,6 +345,16 @@ the WireGuard address only (Phase 6).
    Setting the VPS to Eastern would make it track, at the cost of rewriting
    every timestamp in `guard.log` and `hub.log` -- not worth it while those
    are the logs everyone reads.
+
+   **The two settings are INDEPENDENT. Set both.** Verified 2027-01-01:
+   IBC does not write Gateway's field. A fresh IBC login with `03:00` in
+   its own config left Gateway's Lock and Exit value sitting on its old
+   time, which would have produced two restarts a day -- one from each.
+   They are also DISPLAYED differently, Gateway in 12-hour and the config
+   in 24-hour, so `5:15 PM` and `17:15` are the same setting and look like
+   two different ones. `03:00` in the config is `3:00 AM` in the GUI.
+   Check the AM: `3:00 PM` is 15:00 UTC, which is 10am ET and worse than
+   where this started.
 5. Confirm the port is listening locally and **nowhere else**:
 
    ```
@@ -386,7 +396,9 @@ IBC supplies the credentials Gateway asks for and handles its dialogs.
    IbPassword=<your password>
    TradingMode=paper
 
-   ; machine-local, and this box is UTC: 03:00 here is 22:00 EST
+   ; machine-local, and this box is UTC: 03:00 here is 22:00 EST.
+   ; Does NOT set Gateway's own Lock and Exit field -- set that too,
+   ; to 3:00 AM, or the box restarts twice a day.
    AutoRestartTime=03:00
 
    ; re-initiate login if the 2FA prompt times out instead of sitting dead
