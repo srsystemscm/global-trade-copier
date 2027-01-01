@@ -51,6 +51,49 @@
     stdout goes nowhere and a guard whose decisions are invisible is
     indistinguishable from one that is not running.
 
+.NOTES
+    STALENESS IS MEASURED ON THE PORT, NOT ON THE PROCESS.
+
+    It used to be measured on the process, and that made the guard blind
+    to the failure mode that actually happens. On 2026-12-31 the daily
+    restart needed a fresh login dialog, the RDP session had been left
+    Disconnected, and with no rendering desktop the dialog was never
+    drawn. IBC gave up after 60 seconds (`exit code=1112`) and
+    StartGateway.bat launched it again, over and over.
+
+    Every retry is a NEW java.exe. The old check asked how old the
+    newest Gateway process was, so the answer was always "under a
+    minute", so the verdict was always `still starting, leaving it` --
+    for nine hours and twenty-three minutes, through the whole US
+    trading afternoon, at five-minute intervals, in a log nobody could
+    read as anything but healthy-looking activity.
+
+    The question the guard has to ask is how long the PORT has been
+    closed, which no single process knows. So it is kept in -StatePath
+    across runs. A gap in observation longer than
+    -ObservationGapMinutes means the guard itself was not running, and
+    the marker is not trusted -- otherwise a week-old file would make
+    the first run after a reboot kill a Gateway that is thirty seconds
+    into a perfectly normal login.
+
+    SECOND: IT USED TO LAUNCH A RETRY LOOP ON TOP OF A RETRY LOOP.
+
+    The only thing checked before launching was whether a java.exe
+    existed. Between IBC's retries there is a window with no java at
+    all, and landing in that window meant starting a SECOND
+    StartGateway.bat beside the first. On 2026-12-31 the guard's own
+    17:35, 23:40 and 02:00 launches each added another loop, and the
+    box ended the night with duplicate Gateway instances competing for
+    IBKR's one session per username -- the guard manufacturing the
+    outage it exists to prevent.
+
+    So the launcher is now looked for by name, and a restart that has
+    already been attempted is not attempted again until
+    -RestartCooldownMinutes has passed. The cooldown matters as much as
+    the detection: without it, a stale port plus a failing start is a
+    kill-and-relaunch every five minutes forever, which is the same bug
+    wearing the guard's uniform.
+
 .EXAMPLE
     .\ensure-gateway.ps1
     .\ensure-gateway.ps1 -RestartStale:$false
@@ -61,9 +104,29 @@ param(
     [int]    $Port          = 4002,
     [string] $IbcPath       = 'C:\IBC',
     [string] $StartScript   = 'StartGateway.bat',
+    # Minutes the PORT may stay closed before Gateway is called stuck.
+    # Login takes 30-60s and a daily restart a few minutes; a quarter of
+    # an hour of a closed port is not a slow start.
     [int]    $StaleMinutes  = 15,
     [string] $JavaPathLike  = '*Jts*',
     [string] $LogPath       = 'C:\GTC\logs\guard.log',
+    # How long the port has been closed cannot be read from any process,
+    # because the failure that matters churns through a new one every
+    # minute. It is remembered here instead.
+    [string] $StatePath     = 'C:\GTC\state\gateway-guard.txt',
+    # Longer than this between runs and the guard was not running, so
+    # the marker describes an outage nobody was watching. Three times
+    # the five-minute schedule, which tolerates a slow run or a missed
+    # trigger without trusting a marker from last week.
+    [int]    $ObservationGapMinutes = 20,
+    # Having killed and relaunched once, wait this long before doing it
+    # again. Otherwise a start that fails turns the guard itself into
+    # the five-minute restart loop it is meant to break.
+    [int]    $RestartCooldownMinutes = 15,
+    # The retry loop is driven by StartGateway.bat, which survives the
+    # java processes it launches. Matched on the command line, since
+    # every one of them is cmd.exe.
+    [string] $LauncherMatch = '*StartGateway*',
     # DEFAULTS ON. It did not, and that is why Gateway sat broken from
     # 2026-12-20 to 12-27 while this script ran every five minutes and
     # decided, correctly by its own rules, to do nothing. The reasoning
@@ -120,6 +183,54 @@ function Get-GatewayProcess {
     return $mine
 }
 
+function Get-GatewayLauncher {
+    <#
+        The StartGateway.bat processes, which are what actually retry.
+
+        Looking only for java.exe is what let this script stack a second
+        retry loop onto a first: IBC exits, the batch file loops, and in
+        the gap before the next java starts there is nothing named java
+        on the box at all. A guard that asks "is Gateway running?" hears
+        "no" and launches another launcher.
+
+        cmd.exe is the process name for a running .bat, so the command
+        line is the only thing that distinguishes ours.
+    #>
+    $procs = $null
+    try {
+        $procs = Get-CimInstance -ClassName Win32_Process -Filter "Name='cmd.exe'" -ErrorAction Stop
+    } catch {
+        # Without CIM we cannot tell, and on the start path "cannot tell"
+        # has to mean "do not launch another" -- but returning $null here
+        # would mean the opposite. Say so loudly and let the java checks
+        # carry what they can.
+        Write-Step ("Could not enumerate processes to look for a '{0}' launcher ({1}). Proceeding on the java checks alone." -f $LauncherMatch, $_.Exception.Message)
+        return $null
+    }
+    if ($null -eq $procs) { return $null }
+
+    $mine = @()
+    $unreadable = 0
+    foreach ($p in $procs) {
+        if ($null -eq $p.CommandLine) {
+            # Win32_Process returns a null CommandLine for a process
+            # across a privilege boundary. Gateway's launcher runs
+            # elevated, so a guard that is not elevated cannot read it
+            # and will conclude nothing is retrying -- the exact wrong
+            # answer on the start path. This is only reached while the
+            # port is closed, so it is not routine noise.
+            $unreadable = $unreadable + 1
+            continue
+        }
+        if ($p.CommandLine -like $LauncherMatch) { $mine += $p }
+    }
+    if ($unreadable -gt 0 -and $mine.Count -eq 0) {
+        Write-Step ("{0} cmd.exe process(es) have a command line this guard cannot read, so a '{1}' launcher could be running unseen. Run the guard's scheduled task with -RunLevel Highest." -f $unreadable, $LauncherMatch)
+    }
+    if ($mine.Count -eq 0) { return $null }
+    return $mine
+}
+
 function Test-UnidentifiedJava {
     <#
         True when a java.exe is running that we could NOT positively
@@ -146,31 +257,178 @@ function Test-UnidentifiedJava {
     return $false
 }
 
+function Read-GuardState {
+    <#
+        DownSince, LastChecked and LastRestart, or $null for each that
+        the file does not carry. An unreadable or half-written file
+        reads as "nothing known", which costs one -StaleMinutes of
+        patience and never costs a wrong kill.
+    #>
+    $state = @{ DownSince = $null; LastChecked = $null; LastRestart = $null }
+    if (-not $StatePath) { return $state }
+    if (-not (Test-Path $StatePath)) { return $state }
+
+    try {
+        foreach ($line in (Get-Content -Path $StatePath -ErrorAction Stop)) {
+            $parts = $line -split '=', 2
+            if ($parts.Count -ne 2) { continue }
+
+            $when = $null
+            try {
+                $when = [datetime]::Parse(
+                    $parts[1].Trim(),
+                    [cultureinfo]::InvariantCulture,
+                    [System.Globalization.DateTimeStyles]::RoundtripKind)
+            } catch {
+                $when = $null
+            }
+            if ($null -eq $when) { continue }
+
+            switch ($parts[0].Trim()) {
+                'down-since'   { $state.DownSince   = $when }
+                'last-checked' { $state.LastChecked = $when }
+                'last-restart' { $state.LastRestart = $when }
+            }
+        }
+    } catch {
+        # A guard that refuses to run because its notes are unreadable
+        # is worse than one that starts counting again.
+    }
+    return $state
+}
+
+function Write-GuardState {
+    param([hashtable] $State)
+    if (-not $StatePath) { return }
+    try {
+        $dir = Split-Path -Parent $StatePath
+        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+
+        $lines = @()
+        if ($null -ne $State.DownSince)   { $lines += ("down-since={0}"   -f $State.DownSince.ToString('o')) }
+        if ($null -ne $State.LastChecked) { $lines += ("last-checked={0}" -f $State.LastChecked.ToString('o')) }
+        if ($null -ne $State.LastRestart) { $lines += ("last-restart={0}" -f $State.LastRestart.ToString('o')) }
+        Set-Content -Path $StatePath -Value $lines -Encoding utf8
+    } catch {
+        # Same reasoning as the log: bookkeeping never breaks the restart.
+    }
+}
+
+function Clear-GuardState {
+    if (-not $StatePath) { return }
+    try {
+        if (Test-Path $StatePath) { Remove-Item -Path $StatePath -Force }
+    } catch {
+        # If the marker cannot be cleared the next outage is measured
+        # from a stale time, which -ObservationGapMinutes already
+        # protects against.
+    }
+}
+
+$now = Get-Date
+
 if (Test-GatewayServing -OnPort $Port) {
+    # The outage, if there was one, is over. Forget it, so the next one
+    # is measured from its own beginning.
+    Clear-GuardState
     Write-Step ("Gateway is serving on port {0}; nothing to do" -f $Port)
     exit 0
 }
 
-$existing = Get-GatewayProcess
+# --------------------------------------------------------------------
+# How long has the PORT been closed?
+#
+# Not "how old is this process". A Gateway that cannot draw its login
+# dialog is replaced every minute by IBC, so the newest process is
+# always seconds old and the old check read nine hours of failure as a
+# permanent fresh start.
+# --------------------------------------------------------------------
+$prior = Read-GuardState
+$state = @{ DownSince = $now; LastChecked = $now; LastRestart = $null }
 
-if ($null -ne $existing) {
-    # Present but not listening. Either mid-login, or stuck.
-    $newest = ($existing | Sort-Object StartTime -Descending | Select-Object -First 1)
-    $age = (New-TimeSpan -Start $newest.StartTime -End (Get-Date)).TotalMinutes
-
-    if ($age -lt $StaleMinutes) {
-        Write-Step ("Gateway process {0} started {1:N1} min ago and port {2} is not open yet; still starting, leaving it" -f $newest.Id, $age, $Port)
-        exit 0
+if ($null -ne $prior.DownSince -and $prior.DownSince -le $now) {
+    $gap = $ObservationGapMinutes + 1
+    if ($null -ne $prior.LastChecked) {
+        $gap = (New-TimeSpan -Start $prior.LastChecked -End $now).TotalMinutes
     }
 
+    if ($gap -le $ObservationGapMinutes) {
+        $state.DownSince   = $prior.DownSince
+        $state.LastRestart = $prior.LastRestart
+    } else {
+        Write-Step ("The last check recorded was {0:N1} min ago, over the {1} min gap, so the guard was not running throughout; measuring this outage from now rather than from a marker nobody was watching" -f $gap, $ObservationGapMinutes)
+    }
+}
+
+Write-GuardState -State $state
+$downMinutes = (New-TimeSpan -Start $state.DownSince -End $now).TotalMinutes
+
+$existing  = Get-GatewayProcess
+$launchers = Get-GatewayLauncher
+
+if ($downMinutes -lt $StaleMinutes) {
+    # Inside the budget. Something may well be mid-login -- but say what
+    # is actually there, because "still starting" printed over a crash
+    # loop is the line that made nine hours look like nothing.
+    if ($null -ne $launchers) {
+        $ids = ($launchers | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Step ("Port {0} has been closed {1:N1} of {2} min and a '{3}' launcher is already running (pid {4}); leaving it to finish rather than starting a second one" -f $Port, $downMinutes, $StaleMinutes, $LauncherMatch, $ids)
+        exit 0
+    }
+    if ($null -ne $existing) {
+        $newest = ($existing | Sort-Object StartTime -Descending | Select-Object -First 1)
+        Write-Step ("Port {0} has been closed {1:N1} of {2} min and Gateway process {3} is running; still starting, leaving it" -f $Port, $downMinutes, $StaleMinutes, $newest.Id)
+        exit 0
+    }
+    # Nothing running at all and nothing retrying: Gateway exited and
+    # took IBC with it. That is the 2026-12-20 case, and there is
+    # nothing to wait for. Fall through and start it.
+    Write-Step ("Port {0} has been closed {1:N1} min and neither Gateway nor a launcher is running; nothing is trying to bring it back" -f $Port, $downMinutes)
+} else {
     if (-not $RestartStale) {
-        Write-Step ("STUCK: Gateway process {0} has been up {1:N1} min without opening port {2}, and -RestartStale is off, so it is being left alone. On an unattended box this means it stays down." -f $newest.Id, $age, $Port)
+        Write-Step ("STUCK: port {0} has been closed {1:N1} min and -RestartStale is off, so nothing is being done about it. On an unattended box this means it stays down." -f $Port, $downMinutes)
         exit 1
     }
 
-    Write-Step ("Gateway process {0} up {1:N1} min without opening port {2}; stopping it" -f $newest.Id, $age, $Port)
-    $existing | Stop-Process -Force
-    Start-Sleep -Seconds 5
+    if ($null -ne $state.LastRestart) {
+        $sinceRestart = (New-TimeSpan -Start $state.LastRestart -End $now).TotalMinutes
+        if ($sinceRestart -lt $RestartCooldownMinutes) {
+            # Restarting again now is how a guard becomes the loop. Let
+            # the attempt that is already in flight fail properly first.
+            Write-Step ("Port {0} has been closed {1:N1} min, but a restart was attempted {2:N1} min ago; waiting out the {3} min cooldown rather than stacking another launch" -f $Port, $downMinutes, $sinceRestart, $RestartCooldownMinutes)
+            exit 1
+        }
+    }
+
+    # Tear down the whole failing attempt, launcher first. Killing only
+    # java leaves the batch file to start another one seconds later, and
+    # then there are two.
+    if ($null -ne $launchers) {
+        $ids = ($launchers | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Step ("Port {0} has been closed {1:N1} min with a '{2}' launcher still retrying (pid {3}); stopping the retry loop" -f $Port, $downMinutes, $LauncherMatch, $ids)
+        foreach ($l in $launchers) {
+            try { Stop-Process -Id $l.ProcessId -Force -ErrorAction Stop } catch {
+                Write-Step ("Could not stop launcher {0}: {1}" -f $l.ProcessId, $_.Exception.Message)
+            }
+        }
+    }
+    if ($null -ne $existing) {
+        $ids = ($existing | ForEach-Object { $_.Id }) -join ', '
+        Write-Step ("Port {0} has been closed {1:N1} min; stopping Gateway process {2}" -f $Port, $downMinutes, $ids)
+        $existing | Stop-Process -Force
+    }
+    if ($null -ne $launchers -or $null -ne $existing) {
+        Start-Sleep -Seconds 5
+        $launchers = Get-GatewayLauncher
+    }
+}
+
+if ($null -ne $launchers) {
+    # Either it survived the kill, or one appeared while we were
+    # deciding. Launching beside it is the duplicate-login mistake.
+    $ids = ($launchers | ForEach-Object { $_.ProcessId }) -join ', '
+    Write-Step ("A '{0}' launcher is still running (pid {1}) after being asked to stop. NOT starting another; two of them compete for IBKR's one session per username. Check: Get-CimInstance Win32_Process | Where-Object Name -eq cmd.exe | Select ProcessId,CommandLine" -f $LauncherMatch, $ids)
+    exit 1
 }
 
 if (Test-UnidentifiedJava) {
@@ -187,7 +445,13 @@ if (-not (Test-Path $script)) {
     exit 1
 }
 
-Write-Step ("Gateway is not serving on port {0}; starting it via {1}" -f $Port, $script)
+Write-Step ("Gateway is not serving on port {0} ({1:N1} min); starting it via {2}" -f $Port, $downMinutes, $script)
+
+# Record the attempt BEFORE making it. A launch that hangs this script,
+# or a box that reboots mid-start, must still count as an attempt, or
+# the next run restarts on top of it.
+$state.LastRestart = $now
+Write-GuardState -State $state
 
 # Detached, so Gateway does not die with whatever ran this -- the same
 # lesson restart-copier.ps1 records for the hub.
@@ -199,10 +463,14 @@ $deadline = (Get-Date).AddSeconds(120)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 5
     if (Test-GatewayServing -OnPort $Port) {
+        Clear-GuardState
         Write-Step ("Gateway is serving on port {0}" -f $Port)
         exit 0
     }
 }
 
-Write-Step ("Started Gateway but port {0} did not open within 120s. Check C:\IBC\Logs for the reason -- a credential or TWS_MAJOR_VRSN mismatch exits with an ERRORLEVEL rather than a dialog." -f $Port)
+# The marker is deliberately LEFT in place. The next run needs to know
+# this outage started when it started, not when it last looked, or the
+# budget resets every five minutes and nothing ever escalates.
+Write-Step ("Started Gateway but port {0} did not open within 120s. Check C:\IBC\Logs for the reason -- 'exit code=1112' with 'failed to display login dialog' means the desktop was not rendering (an RDP session left Disconnected), not a credential problem. A TWS_MAJOR_VRSN mismatch exits with an ERRORLEVEL rather than a dialog." -f $Port)
 exit 1

@@ -541,6 +541,37 @@ Gateway and reported it:
 
 1,983 minutes is 33 hours.
 
+That wording is historical. The guard now measures how long the PORT has
+been closed rather than how old the process is, and says so:
+
+    Port 4002 has been closed 1,982.9 min; stopping Gateway process 12444
+
+The change is not cosmetic, and later the same day showed why. From
+17:15 to 02:38 the same guard watched a nine-hour outage and reported
+every five minutes that Gateway was `still starting, leaving it`. That
+was TRUE: the daily restart needed a login dialog, the RDP session had
+been left Disconnected so nothing was rendering to draw it on, IBC gave
+up after 60 seconds and StartGateway.bat launched it again -- and every
+retry is a new java.exe, so the newest process really was seconds old,
+every time anyone asked.
+
+Staleness asked about the process. The thing that was stuck was the
+port, which no single process knows, so it is now kept in
+`C:\GTC\state\gateway-guard.txt` across runs. Read the minutes in these
+lines: they are the age of the OUTAGE, and they are what escalates.
+
+The same night the guard also launched a second `StartGateway.bat`
+beside the first, three times, because the only thing it checked before
+launching was whether a java.exe existed -- and between IBC's retries
+there is a window with none. Two launchers compete for IBKR's one
+session per username. It now looks for the launcher itself, and waits
+out a cooldown after a restart it has already attempted, so a start that
+keeps failing cannot turn the guard into the five-minute restart loop it
+exists to break.
+
+A guard can be deployed, logging, and acting exactly as written, and
+still be asking the wrong question.
+
 **The absence of `guard.log` means the guards are not deployed**, whatever
 the task list says. Both times this failed, the box was running an older
 copy of the script and looked identical from outside. A fix on a branch
